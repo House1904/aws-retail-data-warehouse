@@ -1,0 +1,81 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "WS retail warehouse - private Redshift Serverless in an existing VPC",
+  "Parameters": {
+    "VpcId": {"Type": "AWS::EC2::VPC::Id"},
+    "SubnetIds": {"Type": "List<AWS::EC2::Subnet::Id>"}
+  },
+  "Resources": {
+    "WarehouseSG": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "WS retail Redshift - Data API only, no inbound rules",
+        "VpcId": {"Ref": "VpcId"},
+        "Tags": [{"Key": "Name", "Value": "ws-retail-redshift"}]
+      }
+    },
+    "CopyRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"Service": ["redshift.amazonaws.com", "redshift-serverless.amazonaws.com"]},
+            "Action": "sts:AssumeRole"
+          }]
+        },
+        "Policies": [{
+          "PolicyName": "ReadValidatedTables",
+          "PolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+                "Resource": {"Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}"}
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["s3:GetObject"],
+                "Resource": {"Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/*"}
+              }
+            ]
+          }
+        }]
+      }
+    },
+    "WarehouseNamespace": {
+      "Type": "AWS::RedshiftServerless::Namespace",
+      "Properties": {
+        "NamespaceName": "ws-retail-ns",
+        "DbName": "retail",
+        "AdminUsername": "wsadmin",
+        "ManageAdminPassword": true,
+        "IamRoles": [{"Fn::GetAtt": ["CopyRole", "Arn"]}],
+        "DefaultIamRoleArn": {"Fn::GetAtt": ["CopyRole", "Arn"]}
+      }
+    },
+    "WarehouseWorkgroup": {
+      "Type": "AWS::RedshiftServerless::Workgroup",
+      "Properties": {
+        "WorkgroupName": "ws-retail-wg",
+        "NamespaceName": {"Ref": "WarehouseNamespace"},
+        "BaseCapacity": 4,
+        "MaxCapacity": 8,
+        "PubliclyAccessible": false,
+        "EnhancedVpcRouting": false,
+        "SecurityGroupIds": [{"Fn::GetAtt": ["WarehouseSG", "GroupId"]}],
+        "SubnetIds": {"Ref": "SubnetIds"},
+        "ConfigParameters": [{"ParameterKey": "require_ssl", "ParameterValue": "true"}]
+      }
+    }
+  },
+  "Outputs": {
+    "NamespaceName": {"Value": {"Ref": "WarehouseNamespace"}},
+    "WorkgroupName": {"Value": {"Ref": "WarehouseWorkgroup"}},
+    "Database": {"Value": "retail"},
+    "CopyRoleArn": {"Value": {"Fn::GetAtt": ["CopyRole", "Arn"]}},
+    "SecurityGroupId": {"Value": {"Fn::GetAtt": ["WarehouseSG", "GroupId"]}}
+  }
+}
