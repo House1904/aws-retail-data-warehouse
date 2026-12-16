@@ -98,6 +98,107 @@
         }
       }
     },
+    "ReaderLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/ws-retail-quality-report",
+        "RetentionInDays": 7
+      }
+    },
+    "ReaderRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ReaderRoleAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:ListBucket",
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-quarantine-${AWS::AccountId}"
+                    }
+                  ],
+                  "Condition": {
+                    "StringLike": {
+                      "s3:prefix": "reports/B00?/*.json"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:GetObject",
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/reports/B00?/*.json"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-quarantine-${AWS::AccountId}/reports/B00?/*.json"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "ReaderLogs",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Reader": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "ws-retail-quality-report",
+        "Runtime": "python3.13",
+        "Timeout": 30,
+        "Handler": "index.handler",
+        "Role": {
+          "Fn::GetAtt": [
+            "ReaderRole",
+            "Arn"
+          ]
+        },
+        "Environment": {
+          "Variables": {
+            "ACCOUNT_ID": {
+              "Ref": "AWS::AccountId"
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "\"\"\"Verify only the report produced for this workflow execution.\"\"\"\nimport json\nimport os\nimport re\n\n\ndef check(ok):\n    if not ok:\n        raise ValueError('Invalid or ambiguous Glue report')\n\n\ndef read_report(event, s3, account):\n    v, token = event['validation'], event['run']\n    batch = v['batch_id']\n    check(v['state'] == 'VALIDATED' and re.fullmatch(r'B00[1-5]', batch))\n    check(re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', token))\n    key = f'reports/{batch}/{token}.json'\n    matches = []\n    for zone in ('validated', 'quarantine'):\n        bucket = f'ws-retail-{zone}-{account}'\n        page = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=1)\n        if any(obj['Key'] == key for obj in page.get('Contents', [])):\n            matches.append((zone, bucket))\n    check(len(matches) == 1)\n    zone, bucket = matches[0]\n    with s3.get_object(Bucket=bucket, Key=key)['Body'] as body:\n        raw = body.read(65537)\n    check(len(raw) <= 65536)\n    report = json.loads(raw)\n    check(report['run'] == token and report['batch_id'] == batch\n          and report['sha256'] == v['manifest_sha256']\n          and report['manifest_version'] == v['manifest_version']\n          and report['rows'] == v['source_rows'])\n    files, errors = report['files'], report['errors']\n    check(isinstance(files, list) and isinstance(errors, list))\n    if zone == 'quarantine':\n        check(report['state'] == 'QUARANTINED' and errors and not files)\n    else:\n        check(report['state'] == 'VALIDATED' and not errors and len(files) == v['file_count'])\n        check({batch+'/'+f['table']+'.csv' for f in files} == set(v['csv_versions']))\n        for f in files:\n            expected = f\"tables/{f['table']}/batch_partition={batch}/run={token}/part-00000.parquet\"\n            check(f['key'] == expected and type(f['rows']) is int and f['rows'] >= 0\n                  and f['bytes'] > 0 and re.fullmatch('[a-f0-9]{64}', f['sha256']))\n        check(sum(f['rows'] for f in files) == report['rows'])\n    return dict(state=report['state'], batch_id=batch, rows=report['rows'],\n                file_count=len(files), error_count=len(errors), report_bucket=bucket,\n                report_key=key, run=token)\n\n\ndef handler(event, context):\n    import boto3\n    return read_report(event, boto3.client('s3'), os.environ['ACCOUNT_ID'])\n"
+        }
+      }
+    },
     "WorkflowRole": {
       "Type": "AWS::IAM::Role",
       "Properties": {
@@ -122,11 +223,31 @@
                 {
                   "Effect": "Allow",
                   "Action": "lambda:InvokeFunction",
+                  "Resource": [
+                    {
+                      "Fn::GetAtt": [
+                        "Validator",
+                        "Arn"
+                      ]
+                    },
+                    {
+                      "Fn::GetAtt": [
+                        "Reader",
+                        "Arn"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "glue:StartJobRun",
+                    "glue:GetJobRun",
+                    "glue:GetJobRuns",
+                    "glue:BatchStopJobRun"
+                  ],
                   "Resource": {
-                    "Fn::GetAtt": [
-                      "Validator",
-                      "Arn"
-                    ]
+                    "Fn::Sub": "arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/ws-retail-etl"
                   }
                 }
               ]
@@ -146,11 +267,17 @@
             "Arn"
           ]
         },
-        "DefinitionString": "{\n  \"StartAt\": \"ValidateManifest\",\n  \"TimeoutSeconds\": 300,\n  \"States\": {\n    \"ValidateManifest\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"${ValidatorArn}\",\n      \"TimeoutSeconds\": 75,\n      \"ResultPath\": \"$.validation\",\n      \"Retry\": [{\n        \"ErrorEquals\": [\"Lambda.ServiceException\", \"Lambda.AWSLambdaException\", \"Lambda.SdkClientException\", \"Lambda.TooManyRequestsException\"],\n        \"IntervalSeconds\": 2, \"MaxAttempts\": 2, \"BackoffRate\": 2\n      }],\n      \"Catch\": [{\"ErrorEquals\": [\"States.ALL\"], \"Next\": \"ValidatorError\"}],\n      \"Next\": \"CheckResult\"\n    },\n    \"CheckResult\": {\n      \"Type\": \"Choice\",\n      \"Choices\": [{\"Variable\": \"$.validation.state\", \"StringEquals\": \"VALIDATED\", \"Next\": \"ValidationPassed\"}],\n      \"Default\": \"Rejected\"\n    },\n    \"ValidationPassed\": {\"Type\": \"Succeed\"},\n    \"Rejected\": {\"Type\": \"Fail\", \"Error\": \"ManifestRejected\", \"CausePath\": \"$.validation.reason\"},\n    \"ValidatorError\": {\"Type\": \"Fail\", \"Error\": \"ValidatorError\", \"Cause\": \"Inspect execution history and Lambda logs\"}\n  }\n}\n",
+        "DefinitionString": "{\n  \"StartAt\": \"ValidateManifest\",\n  \"TimeoutSeconds\": 1200,\n  \"States\": {\n    \"ValidateManifest\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"${ValidatorArn}\",\n      \"TimeoutSeconds\": 75,\n      \"ResultPath\": \"$.validation\",\n      \"Retry\": [{\n        \"ErrorEquals\": [\"Lambda.ServiceException\", \"Lambda.AWSLambdaException\", \"Lambda.SdkClientException\", \"Lambda.TooManyRequestsException\"],\n        \"IntervalSeconds\": 2, \"MaxAttempts\": 2, \"BackoffRate\": 2\n      }],\n      \"Catch\": [{\"ErrorEquals\": [\"States.ALL\"], \"Next\": \"ValidatorError\"}],\n      \"Next\": \"CheckResult\"\n    },\n    \"CheckResult\": {\n      \"Type\": \"Choice\",\n      \"Choices\": [{\"Variable\": \"$.validation.state\", \"StringEquals\": \"VALIDATED\", \"Next\": \"PrepareRun\"}],\n      \"Default\": \"Rejected\"\n    },\n    \"PrepareRun\": {\n      \"Type\": \"Pass\",\n      \"Parameters\": {\"run.$\": \"States.UUID()\"},\n      \"ResultPath\": \"$.etl\",\n      \"Next\": \"RunGlueJob\"\n    },\n    \"RunGlueJob\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"arn:aws:states:::glue:startJobRun.sync\",\n      \"Parameters\": {\n        \"JobName\": \"ws-retail-etl\",\n        \"Arguments\": {\n          \"--BATCH_ID.$\": \"$.validation.batch_id\",\n          \"--MANIFEST_VERSION.$\": \"$.validation.manifest_version\",\n          \"--RUN_TOKEN.$\": \"$.etl.run\"\n        }\n      },\n      \"TimeoutSeconds\": 900,\n      \"ResultPath\": \"$.glue\",\n      \"Catch\": [{\"ErrorEquals\": [\"States.ALL\"], \"ResultPath\": \"$.failure\", \"Next\": \"ETLError\"}],\n      \"Next\": \"ReadQualityReport\"\n    },\n    \"ReadQualityReport\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"${ReaderArn}\",\n      \"Parameters\": {\"validation.$\": \"$.validation\", \"run.$\": \"$.etl.run\"},\n      \"TimeoutSeconds\": 40,\n      \"ResultPath\": \"$.quality\",\n      \"Catch\": [{\"ErrorEquals\": [\"States.ALL\"], \"ResultPath\": \"$.failure\", \"Next\": \"ReportError\"}],\n      \"Next\": \"CheckDataQuality\"\n    },\n    \"CheckDataQuality\": {\n      \"Type\": \"Choice\",\n      \"Choices\": [\n        {\"Variable\": \"$.quality.state\", \"StringEquals\": \"VALIDATED\", \"Next\": \"ETLPassed\"},\n        {\"Variable\": \"$.quality.state\", \"StringEquals\": \"QUARANTINED\", \"Next\": \"Quarantined\"}\n      ],\n      \"Default\": \"ReportError\"\n    },\n    \"ETLPassed\": {\"Type\": \"Succeed\"},\n    \"Quarantined\": {\"Type\": \"Succeed\"},\n    \"ETLError\": {\"Type\": \"Fail\", \"Error\": \"GlueJobFailed\"},\n    \"ReportError\": {\"Type\": \"Fail\", \"Error\": \"QualityReportError\"},\n    \"Rejected\": {\"Type\": \"Fail\", \"Error\": \"ManifestRejected\", \"CausePath\": \"$.validation.reason\"},\n    \"ValidatorError\": {\"Type\": \"Fail\", \"Error\": \"ValidatorError\", \"Cause\": \"Inspect execution history and Lambda logs\"}\n  }\n}\n",
         "DefinitionSubstitutions": {
           "ValidatorArn": {
             "Fn::GetAtt": [
               "Validator",
+              "Arn"
+            ]
+          },
+          "ReaderArn": {
+            "Fn::GetAtt": [
+              "Reader",
               "Arn"
             ]
           }

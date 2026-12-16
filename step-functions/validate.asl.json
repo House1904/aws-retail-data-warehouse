@@ -1,6 +1,6 @@
 {
   "StartAt": "ValidateManifest",
-  "TimeoutSeconds": 300,
+  "TimeoutSeconds": 1200,
   "States": {
     "ValidateManifest": {
       "Type": "Task",
@@ -16,10 +16,52 @@
     },
     "CheckResult": {
       "Type": "Choice",
-      "Choices": [{"Variable": "$.validation.state", "StringEquals": "VALIDATED", "Next": "ValidationPassed"}],
+      "Choices": [{"Variable": "$.validation.state", "StringEquals": "VALIDATED", "Next": "PrepareRun"}],
       "Default": "Rejected"
     },
-    "ValidationPassed": {"Type": "Succeed"},
+    "PrepareRun": {
+      "Type": "Pass",
+      "Parameters": {"run.$": "States.UUID()"},
+      "ResultPath": "$.etl",
+      "Next": "RunGlueJob"
+    },
+    "RunGlueJob": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "ws-retail-etl",
+        "Arguments": {
+          "--BATCH_ID.$": "$.validation.batch_id",
+          "--MANIFEST_VERSION.$": "$.validation.manifest_version",
+          "--RUN_TOKEN.$": "$.etl.run"
+        }
+      },
+      "TimeoutSeconds": 900,
+      "ResultPath": "$.glue",
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "ETLError"}],
+      "Next": "ReadQualityReport"
+    },
+    "ReadQualityReport": {
+      "Type": "Task",
+      "Resource": "${ReaderArn}",
+      "Parameters": {"validation.$": "$.validation", "run.$": "$.etl.run"},
+      "TimeoutSeconds": 40,
+      "ResultPath": "$.quality",
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "ReportError"}],
+      "Next": "CheckDataQuality"
+    },
+    "CheckDataQuality": {
+      "Type": "Choice",
+      "Choices": [
+        {"Variable": "$.quality.state", "StringEquals": "VALIDATED", "Next": "ETLPassed"},
+        {"Variable": "$.quality.state", "StringEquals": "QUARANTINED", "Next": "Quarantined"}
+      ],
+      "Default": "ReportError"
+    },
+    "ETLPassed": {"Type": "Succeed"},
+    "Quarantined": {"Type": "Succeed"},
+    "ETLError": {"Type": "Fail", "Error": "GlueJobFailed"},
+    "ReportError": {"Type": "Fail", "Error": "QualityReportError"},
     "Rejected": {"Type": "Fail", "Error": "ManifestRejected", "CausePath": "$.validation.reason"},
     "ValidatorError": {"Type": "Fail", "Error": "ValidatorError", "Cause": "Inspect execution history and Lambda logs"}
   }

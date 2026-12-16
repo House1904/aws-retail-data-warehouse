@@ -42,11 +42,27 @@ def generate():
     add('Validator', 'Lambda::Function', FunctionName='ws-retail-validator', Runtime='python3.13',
         MemorySize=256, Timeout=60, Handler='index.handler', Role=arn('ValidatorRole'),
         Environment={'Variables': {'RAW_BUCKET': {'Fn::Sub': bucket}}}, Code={'ZipFile': code})
-    role('WorkflowRole', 'states.amazonaws.com', [allow('lambda:InvokeFunction', arn('Validator'))])
+    buckets = [{'Fn::Sub': 'arn:aws:s3:::ws-retail-'+z+'-${AWS::AccountId}'}
+               for z in ('validated', 'quarantine')]
+    add('ReaderLogs', 'Logs::LogGroup', LogGroupName='/aws/lambda/ws-retail-quality-report',
+        RetentionInDays=7)
+    role('ReaderRole', 'lambda.amazonaws.com', [
+        dict(allow('s3:ListBucket', buckets),
+             Condition={'StringLike': {'s3:prefix': 'reports/B00?/*.json'}}),
+        allow('s3:GetObject', [{'Fn::Sub': b['Fn::Sub']+'/reports/B00?/*.json'} for b in buckets]),
+        allow(['logs:CreateLogStream', 'logs:PutLogEvents'], arn('ReaderLogs'))])
+    add('Reader', 'Lambda::Function', FunctionName='ws-retail-quality-report', Runtime='python3.13',
+        Timeout=30, Handler='index.handler', Role=arn('ReaderRole'),
+        Environment={'Variables': {'ACCOUNT_ID': {'Ref': 'AWS::AccountId'}}},
+        Code={'ZipFile': read('lambdas/quality_report.py')})
+    role('WorkflowRole', 'states.amazonaws.com', [
+        allow('lambda:InvokeFunction', [arn('Validator'), arn('Reader')]),
+        allow(['glue:StartJobRun', 'glue:GetJobRun', 'glue:GetJobRuns', 'glue:BatchStopJobRun'],
+              {'Fn::Sub': 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/ws-retail-etl'})])
     add('Workflow', 'StepFunctions::StateMachine', StateMachineName='ws-retail-workflow',
         StateMachineType='STANDARD', RoleArn=arn('WorkflowRole'),
         DefinitionString=read('step-functions/validate.asl.json'),
-        DefinitionSubstitutions={'ValidatorArn': arn('Validator')})
+        DefinitionSubstitutions={'ValidatorArn': arn('Validator'), 'ReaderArn': arn('Reader')})
     return dict(AWSTemplateFormatVersion='2010-09-09', Resources=resources,
                 Outputs={'WorkflowArn': {'Value': {'Ref':'Workflow'}}})
 

@@ -1,5 +1,6 @@
-"""Manual read-only B001 workflow checks. Run in Singapore CloudShell."""
+"""Manual B001 checks. A valid execution starts a billable Glue job. Run in Singapore CloudShell."""
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -22,11 +23,13 @@ def run():
     event = dict(batch_id='B001', sequence_no=1, key=key, bucket=bucket,
                  version_id=version, expected_sha256=ref['manifest_sha256'])
     sf = session.client('stepfunctions')
-    for negative in (False, True):
+    if sys.argv[1:] not in ([], ['--run-glue']):
+        raise SystemExit('Use --run-glue to include one paid B001 run')
+    for negative in ([True, False] if sys.argv[1:] else [True]):
         payload = dict(event, expected_sha256='0'*64) if negative else event
         execution = sf.start_execution(stateMachineArn=arn, input=json.dumps(payload))['executionArn']
         print('Negative' if negative else 'B001', execution, flush=True)
-        deadline = time.monotonic() + 320
+        deadline = time.monotonic() + 1240
         while True:
             result = sf.describe_execution(executionArn=execution)
             if result['status'] != 'RUNNING':
@@ -47,8 +50,16 @@ def run():
                 validation['source_rows'], validation['manifest_version'], validation['manifest_sha256']) != (
                     'VALIDATED','B001',11,176124,version,event['expected_sha256']):
                 raise RuntimeError('Unexpected validation output')
-            print('VALIDATED B001 11 files, 176124 declared rows')
-    print('WORKFLOW_PROBE_OK')
+            output = json.loads(result['output'])
+            q = output['quality']
+            if (q['state'], q['batch_id'], q['file_count'], q['rows'], q['error_count'],
+                q['report_bucket'], q['report_key']) != (
+                    'VALIDATED', 'B001', 11, 176124, 0, 'ws-retail-validated-'+account,
+                    'reports/B001/'+output['etl']['run']+'.json'):
+                raise RuntimeError(q)
+            print(json.dumps(q, indent=2))
+            print('ETL_B001_OK')
+    print('WORKFLOW_PROBE_OK' if sys.argv[1:] else 'NEGATIVE_ONLY_OK')
 
 
 if __name__ == '__main__':
