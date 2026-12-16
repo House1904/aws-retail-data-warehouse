@@ -50,11 +50,13 @@ def limit(client, arn):
     wanted = dict(resourceArn=arn, usageType='serverless-compute', period='daily',
                   amount=4, breachAction='deactivate')
     def daily():
-        args = dict(resourceArn=arn, usageType='serverless-compute')
+        # ListUsageLimits accepts only one of resourceArn and usageType.
+        args = dict(resourceArn=arn)
         found = []
         while True:
             page = client.list_usage_limits(**args)
-            found.extend(x for x in page['usageLimits'] if x['period'] == 'daily')
+            found.extend(x for x in page['usageLimits']
+                         if x['period'] == 'daily' and x['usageType'] == 'serverless-compute')
             if not page.get('nextToken'):
                 return found
             args['nextToken'] = page['nextToken']

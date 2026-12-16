@@ -66,9 +66,35 @@ class RedshiftTests(unittest.TestCase):
         api.create_usage_limit.assert_called_once_with(resourceArn='arn', usageType='serverless-compute',
                                                        period='daily', amount=4, breachAction='deactivate')
 
+    def test_list_by_arn_only(self):
+        api = MagicMock()
+        api.list_usage_limits.return_value = dict(usageLimits=[
+            dict(resourceArn='arn', usageType='serverless-compute', period='daily',
+                 amount=4, breachAction='deactivate', usageLimitId='id')])
+        with unittest.mock.patch('builtins.print'):
+            rs.limit(api, 'arn')
+        api.list_usage_limits.assert_called_once_with(resourceArn='arn')
+        api.create_usage_limit.assert_not_called()
+
+    def test_daily_compute_on_second_page(self):
+        api = MagicMock()
+        api.list_usage_limits.side_effect = [
+            dict(usageLimits=[dict(period='daily', usageType='cross-region-datasharing'),
+                              dict(period='monthly', usageType='serverless-compute')],
+                 nextToken='nextpage'),
+            dict(usageLimits=[dict(resourceArn='arn', usageType='serverless-compute',
+                                   period='daily', amount=4, breachAction='deactivate',
+                                   usageLimitId='id')])]
+        with unittest.mock.patch('builtins.print'):
+            rs.limit(api, 'arn')
+        self.assertEqual(api.list_usage_limits.call_args_list, [
+            unittest.mock.call(resourceArn='arn'),
+            unittest.mock.call(resourceArn='arn', nextToken='nextpage')])
+        api.create_usage_limit.assert_not_called()
+
     def test_existing_limit(self):
         api = MagicMock()
-        api.list_usage_limits.return_value = dict(usageLimits=[dict(period='daily',amount=1)])
+        api.list_usage_limits.return_value = dict(usageLimits=[dict(period='daily', amount=1, usageType='serverless-compute')])
         with self.assertRaises(RuntimeError):
             rs.limit(api, 'arn')
         api.create_usage_limit.assert_not_called()
