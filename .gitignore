@@ -1,0 +1,15 @@
+data/
+demo/
+source_csv/
+rebuild/
+*.csv
+*.zip
+*.parquet
+*.pem
+.env*
+.aws/
+.aws-sam/
+.venv/
+__pycache__/
+*.pyc
+*.log

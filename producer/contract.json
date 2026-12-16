@@ -1,0 +1,444 @@
+{
+  "version": "1.0",
+  "encoding": "utf-8",
+  "separator": ",",
+  "profiles": {
+    "initial": [
+      "sales_detail",
+      "weather_store",
+      "product",
+      "customer",
+      "event",
+      "store",
+      "sales",
+      "customer_visit",
+      "employee",
+      "schedule",
+      "payment_method"
+    ],
+    "incremental": [
+      "customer_visit",
+      "sales",
+      "sales_detail",
+      "event",
+      "weather_store"
+    ],
+    "scd": [
+      "customer",
+      "employee",
+      "product"
+    ]
+  },
+  "tables": {
+    "sales_detail": {
+      "columns": [
+        {
+          "source": "sales_id",
+          "target": "sales_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "product_id",
+          "target": "product_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "quantity",
+          "target": "quantity",
+          "type": "INTEGER",
+          "required": true
+        }
+      ],
+      "key": [
+        "sales_id",
+        "product_id"
+      ],
+      "references": {
+        "product_id": "product",
+        "sales_id": "sales"
+      }
+    },
+    "weather_store": {
+      "columns": [
+        {
+          "source": "weather_id",
+          "target": "weather_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "store_id",
+          "target": "store_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "weather_condition",
+          "target": "weather_condition",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "date",
+          "target": "weather_date",
+          "type": "DATE",
+          "required": true
+        }
+      ],
+      "key": [
+        "weather_id"
+      ],
+      "references": {
+        "store_id": "store"
+      },
+      "unique": [
+        "store_id",
+        "date"
+      ]
+    },
+    "product": {
+      "columns": [
+        {
+          "source": "product_id",
+          "target": "product_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "name",
+          "target": "product_name",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "price",
+          "target": "price",
+          "type": "DECIMAL(12,2)",
+          "required": true
+        },
+        {
+          "source": "main_ingredient",
+          "target": "main_ingredient",
+          "type": "VARCHAR(256)",
+          "required": true
+        }
+      ],
+      "key": [
+        "product_id"
+      ],
+      "references": {}
+    },
+    "customer": {
+      "columns": [
+        {
+          "source": "customer_id",
+          "target": "customer_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "full_name",
+          "target": "full_name",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "age",
+          "target": "age",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "gender",
+          "target": "gender",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "location",
+          "target": "location",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "customer_membership",
+          "target": "customer_membership",
+          "type": "VARCHAR(256)",
+          "required": true
+        }
+      ],
+      "key": [
+        "customer_id"
+      ],
+      "references": {}
+    },
+    "event": {
+      "columns": [
+        {
+          "source": "event_id",
+          "target": "event_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "store_id",
+          "target": "store_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "event_name",
+          "target": "event_name",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "start_date",
+          "target": "start_date",
+          "type": "DATE",
+          "required": true
+        },
+        {
+          "source": "finish_date",
+          "target": "finish_date",
+          "type": "DATE",
+          "required": true
+        }
+      ],
+      "key": [
+        "event_id"
+      ],
+      "references": {
+        "store_id": "store"
+      }
+    },
+    "store": {
+      "columns": [
+        {
+          "source": "store_id",
+          "target": "store_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "location",
+          "target": "location",
+          "type": "VARCHAR(256)",
+          "required": true
+        }
+      ],
+      "key": [
+        "store_id"
+      ],
+      "references": {}
+    },
+    "sales": {
+      "columns": [
+        {
+          "source": "sales_id",
+          "target": "sales_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "visit_id",
+          "target": "visit_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "employee_id",
+          "target": "employee_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "payment_method_id",
+          "target": "payment_method_id",
+          "type": "INTEGER",
+          "required": true
+        }
+      ],
+      "key": [
+        "sales_id"
+      ],
+      "references": {
+        "visit_id": "customer_visit",
+        "employee_id": "employee",
+        "payment_method_id": "payment_method"
+      }
+    },
+    "customer_visit": {
+      "columns": [
+        {
+          "source": "visit_id",
+          "target": "visit_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "customer_id",
+          "target": "customer_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "store_id",
+          "target": "store_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "date",
+          "target": "visit_date",
+          "type": "DATE",
+          "required": true
+        },
+        {
+          "source": "entry_timestamp",
+          "target": "entry_time",
+          "type": "VARCHAR(5)",
+          "required": true
+        },
+        {
+          "source": "exit_timestamp",
+          "target": "exit_time",
+          "type": "VARCHAR(5)",
+          "required": true
+        }
+      ],
+      "key": [
+        "visit_id"
+      ],
+      "references": {
+        "customer_id": "customer",
+        "store_id": "store"
+      }
+    },
+    "employee": {
+      "columns": [
+        {
+          "source": "employee_id",
+          "target": "employee_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "name",
+          "target": "employee_name",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "age",
+          "target": "age",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "gender",
+          "target": "gender",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "schedule_id",
+          "target": "schedule_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "store_id",
+          "target": "store_id",
+          "type": "INTEGER",
+          "required": true
+        }
+      ],
+      "key": [
+        "employee_id"
+      ],
+      "references": {
+        "schedule_id": "schedule",
+        "store_id": "store"
+      }
+    },
+    "schedule": {
+      "columns": [
+        {
+          "source": "schedule_id",
+          "target": "schedule_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "day_1",
+          "target": "work_day_1",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "day_2",
+          "target": "work_day_2",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "day_3",
+          "target": "work_day_3",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "day_4",
+          "target": "work_day_4",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "day_5",
+          "target": "work_day_5",
+          "type": "VARCHAR(256)",
+          "required": true
+        },
+        {
+          "source": "entry_hour",
+          "target": "entry_hour",
+          "type": "VARCHAR(5)",
+          "required": true
+        },
+        {
+          "source": "exit_hour",
+          "target": "exit_hour",
+          "type": "VARCHAR(5)",
+          "required": true
+        }
+      ],
+      "key": [
+        "schedule_id"
+      ],
+      "references": {}
+    },
+    "payment_method": {
+      "columns": [
+        {
+          "source": "payment_method_id",
+          "target": "payment_method_id",
+          "type": "INTEGER",
+          "required": true
+        },
+        {
+          "source": "name",
+          "target": "method_name",
+          "type": "VARCHAR(256)",
+          "required": true
+        }
+      ],
+      "key": [
+        "payment_method_id"
+      ],
+      "references": {}
+    }
+  }
+}
