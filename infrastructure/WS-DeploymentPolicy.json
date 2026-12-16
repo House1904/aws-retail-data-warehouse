@@ -2,11 +2,15 @@
   "Version": "2012-10-17",
   "Statement": [
     {
+      "Sid": "AllowS3ConsoleBucketListing",
+      "Effect": "Allow",
+      "Action": "s3:ListAllMyBuckets",
+      "Resource": "*"
+    },
+    {
       "Sid": "Validate",
       "Effect": "Allow",
-      "Action": [
-        "cloudformation:ValidateTemplate"
-      ],
+      "Action": ["cloudformation:ValidateTemplate"],
       "Resource": "*",
       "Condition": {
         "StringEquals": {
@@ -29,7 +33,7 @@
         "cloudformation:ListStackResources",
         "cloudformation:GetTemplate"
       ],
-      "Resource": "arn:aws:cloudformation:ap-southeast-1:${aws:PrincipalAccount}:stack/ws-retail-storage/*",
+      "Resource": "arn:aws:cloudformation:ap-southeast-1:472158500761:stack/ws-retail-storage/*",
       "Condition": {
         "StringEquals": {
           "aws:RequestedRegion": "ap-southeast-1"
