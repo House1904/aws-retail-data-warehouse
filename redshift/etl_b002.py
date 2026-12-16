@@ -81,6 +81,7 @@ def verify(s3,result):
                 and hashlib.sha256(data).hexdigest()==f['sha256'], 'Bad file '+path)
     print(json.dumps(q,indent=2))
     print('ETL_B002_OK')
+    return report
 
 
 def run(session,action):
