@@ -1,0 +1,55 @@
+"""Generate a standalone CloudFormation template from the validator and ASL."""
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def read(path):
+    return (ROOT/path).read_text(encoding='utf-8')
+
+
+def generate():
+    resources = {}
+
+    def add(key, kind, **properties):
+        resources[key] = {'Type': 'AWS::'+kind, 'Properties': properties}
+
+    def arn(key):
+        return {'Fn::GetAtt': [key, 'Arn']}
+
+    def allow(action, resource):
+        return dict(Effect='Allow', Action=action, Resource=resource)
+
+    def role(key, principal, grants):
+        trust = dict(Effect='Allow', Principal={'Service': principal}, Action='sts:AssumeRole')
+        add(key, 'IAM::Role',
+            AssumeRolePolicyDocument=dict(Version='2012-10-17', Statement=[trust]),
+            Policies=[dict(PolicyName=key+'Access',
+                           PolicyDocument=dict(Version='2012-10-17', Statement=grants))])
+
+    contract = json.loads(read('producer/contract.json'))
+    contract = {k: contract[k] for k in ('version', 'profiles')}
+    refs = json.loads(read('tests/batch-reference.json'))['batches']
+    approved = {row['batch']: row['manifest_sha256'] for row in refs}
+    code = f'APPROVED = {approved!r}\nCONTRACT = {contract!r}\n' + read('lambdas/validator.py')
+    bucket = 'ws-retail-raw-${AWS::AccountId}'
+    objects = [{'Fn::Sub': 'arn:aws:s3:::'+bucket+'/'+b+'/*'} for b in approved]
+    add('ValidatorLogs', 'Logs::LogGroup', LogGroupName='/aws/lambda/ws-retail-validator', RetentionInDays=7)
+    role('ValidatorRole', 'lambda.amazonaws.com', [
+        allow(['s3:GetObject', 's3:GetObjectVersion'], objects),
+        allow(['logs:CreateLogStream', 'logs:PutLogEvents'], arn('ValidatorLogs'))])
+    add('Validator', 'Lambda::Function', FunctionName='ws-retail-validator', Runtime='python3.13',
+        MemorySize=256, Timeout=60, Handler='index.handler', Role=arn('ValidatorRole'),
+        Environment={'Variables': {'RAW_BUCKET': {'Fn::Sub': bucket}}}, Code={'ZipFile': code})
+    role('WorkflowRole', 'states.amazonaws.com', [allow('lambda:InvokeFunction', arn('Validator'))])
+    add('Workflow', 'StepFunctions::StateMachine', StateMachineName='ws-retail-workflow',
+        StateMachineType='STANDARD', RoleArn=arn('WorkflowRole'),
+        DefinitionString=read('step-functions/validate.asl.json'),
+        DefinitionSubstitutions={'ValidatorArn': arn('Validator')})
+    return dict(AWSTemplateFormatVersion='2010-09-09', Resources=resources,
+                Outputs={'WorkflowArn': {'Value': {'Ref':'Workflow'}}})
+
+
+if __name__ == '__main__':
+    (ROOT/'infrastructure/workflow.json').write_bytes((json.dumps(generate(), indent=2)+'\n').encode())

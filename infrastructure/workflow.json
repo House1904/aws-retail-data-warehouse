@@ -1,0 +1,168 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "ValidatorLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/ws-retail-validator",
+        "RetentionInDays": 7
+      }
+    },
+    "ValidatorRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ValidatorRoleAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:GetObjectVersion"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B001/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B002/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B003/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B004/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B005/*"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "ValidatorLogs",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Validator": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "ws-retail-validator",
+        "Runtime": "python3.13",
+        "MemorySize": 256,
+        "Timeout": 60,
+        "Handler": "index.handler",
+        "Role": {
+          "Fn::GetAtt": [
+            "ValidatorRole",
+            "Arn"
+          ]
+        },
+        "Environment": {
+          "Variables": {
+            "RAW_BUCKET": {
+              "Fn::Sub": "ws-retail-raw-${AWS::AccountId}"
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "APPROVED = {'B001': '2d6b118becbdac944114be7ae9e54ad248b5df43c87f7c4d2e758adb690bb5a6', 'B002': '8606f944022a0726b0f19394c114cb0ae9b33932f97a623c47075bc8211d6cd8', 'B003': '8883c85eef47520bfca2e064e3fcd86f6ba1d9bccba715f7e85ae60cf010b9af', 'B004': '1fd6fb56ee15fc2e5e18f37fbd8110302ab9409b83c79c13b7d3e639e36aa7e5', 'B005': 'c84a6eb4bd132ea25dc31656c439cc8d78ca6d17cc67a9ef12b6bc09f29db37f'}\nCONTRACT = {'version': '1.0', 'profiles': {'initial': ['sales_detail', 'weather_store', 'product', 'customer', 'event', 'store', 'sales', 'customer_visit', 'employee', 'schedule', 'payment_method'], 'incremental': ['customer_visit', 'sales', 'sales_detail', 'event', 'weather_store'], 'scd': ['customer', 'employee', 'product']}}\n\"\"\"Read-only validator. Builder supplies CONTRACT and APPROVED.\"\"\"\nimport hashlib\nimport json\nimport os\n\n\nclass Invalid(Exception):\n    pass\n\n\ndef require(value, message):\n    if not value:\n        raise Invalid(message)\n\n\ndef fetch(client, bucket, key, limit, version=None):\n    request = dict(Bucket=bucket, Key=key)\n    if version:\n        request['VersionId'] = version\n    obj = client.get_object(**request)\n    stream = obj['Body']\n    try:\n        actual = obj.get('VersionId')\n        require(actual and actual != 'null' and (not version or actual == version), 'VERSION')\n        require(obj['ContentLength'] <= limit, 'SIZE')\n        data = stream.read(limit + 1)\n        require(len(data) == obj['ContentLength'], 'TRUNCATED')\n        return data, actual\n    finally:\n        stream.close()\n\n\ndef validate(event, client, bucket):\n    require(isinstance(event, dict), 'INPUT')\n    batch = event.get('batch_id')\n    require(isinstance(batch, str) and batch in APPROVED, 'BATCH')\n    key = batch + '/manifest.json'\n    require(event.get('bucket') == bucket and event.get('key') == key, 'LOCATION')\n    version = event.get('version_id')\n    require(isinstance(version, str) and version and version != 'null', 'VERSION')\n    digest = APPROVED[batch]\n    require(event.get('expected_sha256') == digest, 'INPUT_HASH')\n    require(event.get('sequence_no') == int(batch[1:]), 'SEQUENCE')\n    blob, _ = fetch(client, bucket, key, 32768, version)\n    require(hashlib.sha256(blob).hexdigest() == digest, 'MANIFEST_HASH')\n    manifest = json.loads(blob)\n    require(manifest['batch_id'] == batch and manifest['sequence_no'] == event['sequence_no'], 'IDENTITY')\n    require(manifest['contract_version'] == CONTRACT['version'], 'CONTRACT')\n    profile = manifest['profile']\n    require(profile in CONTRACT['profiles'], 'PROFILE')\n    files = manifest['files']\n    expected = sorted(batch + '/' + table + '.csv' for table in CONTRACT['profiles'][profile])\n    require(sorted(x['key'] for x in files) == expected, 'FILE_SET')\n    require(sum(x['rows'] for x in files) == manifest['source_rows'], 'ROW_METADATA')\n    versions = {}\n    for item in files:\n        name = item['key']\n        data, vid = fetch(client, bucket, name, item['bytes'])\n        require(len(data) == item['bytes'], 'SIZE')\n        require(hashlib.sha256(data).hexdigest() == item['sha256'], 'CSV_HASH')\n        versions[name] = vid\n    return dict(state='VALIDATED', batch_id=batch, manifest_sha256=digest,\n                manifest_version=version, file_count=len(files), source_rows=manifest['source_rows'],\n                profile=profile, csv_versions=versions)\n\n\ndef handler(event, context):\n    import boto3\n    try:\n        return validate(event, boto3.client('s3'), os.environ['RAW_BUCKET'])\n    except Invalid as exc:\n        return dict(state='REJECTED', reason=str(exc))\n"
+        }
+      }
+    },
+    "WorkflowRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "states.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "WorkflowRoleAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "lambda:InvokeFunction",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Validator",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Workflow": {
+      "Type": "AWS::StepFunctions::StateMachine",
+      "Properties": {
+        "StateMachineName": "ws-retail-workflow",
+        "StateMachineType": "STANDARD",
+        "RoleArn": {
+          "Fn::GetAtt": [
+            "WorkflowRole",
+            "Arn"
+          ]
+        },
+        "DefinitionString": "{\n  \"StartAt\": \"ValidateManifest\",\n  \"TimeoutSeconds\": 300,\n  \"States\": {\n    \"ValidateManifest\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"${ValidatorArn}\",\n      \"TimeoutSeconds\": 75,\n      \"ResultPath\": \"$.validation\",\n      \"Retry\": [{\n        \"ErrorEquals\": [\"Lambda.ServiceException\", \"Lambda.AWSLambdaException\", \"Lambda.SdkClientException\", \"Lambda.TooManyRequestsException\"],\n        \"IntervalSeconds\": 2, \"MaxAttempts\": 2, \"BackoffRate\": 2\n      }],\n      \"Catch\": [{\"ErrorEquals\": [\"States.ALL\"], \"Next\": \"ValidatorError\"}],\n      \"Next\": \"CheckResult\"\n    },\n    \"CheckResult\": {\n      \"Type\": \"Choice\",\n      \"Choices\": [{\"Variable\": \"$.validation.state\", \"StringEquals\": \"VALIDATED\", \"Next\": \"ValidationPassed\"}],\n      \"Default\": \"Rejected\"\n    },\n    \"ValidationPassed\": {\"Type\": \"Succeed\"},\n    \"Rejected\": {\"Type\": \"Fail\", \"Error\": \"ManifestRejected\", \"CausePath\": \"$.validation.reason\"},\n    \"ValidatorError\": {\"Type\": \"Fail\", \"Error\": \"ValidatorError\", \"Cause\": \"Inspect execution history and Lambda logs\"}\n  }\n}\n",
+        "DefinitionSubstitutions": {
+          "ValidatorArn": {
+            "Fn::GetAtt": [
+              "Validator",
+              "Arn"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "WorkflowArn": {
+      "Value": {
+        "Ref": "Workflow"
+      }
+    }
+  }
+}

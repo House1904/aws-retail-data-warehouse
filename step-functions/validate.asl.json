@@ -1,0 +1,26 @@
+{
+  "StartAt": "ValidateManifest",
+  "TimeoutSeconds": 300,
+  "States": {
+    "ValidateManifest": {
+      "Type": "Task",
+      "Resource": "${ValidatorArn}",
+      "TimeoutSeconds": 75,
+      "ResultPath": "$.validation",
+      "Retry": [{
+        "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+        "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2
+      }],
+      "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "ValidatorError"}],
+      "Next": "CheckResult"
+    },
+    "CheckResult": {
+      "Type": "Choice",
+      "Choices": [{"Variable": "$.validation.state", "StringEquals": "VALIDATED", "Next": "ValidationPassed"}],
+      "Default": "Rejected"
+    },
+    "ValidationPassed": {"Type": "Succeed"},
+    "Rejected": {"Type": "Fail", "Error": "ManifestRejected", "CausePath": "$.validation.reason"},
+    "ValidatorError": {"Type": "Fail", "Error": "ValidatorError", "Cause": "Inspect execution history and Lambda logs"}
+  }
+}
