@@ -28,7 +28,7 @@ SELECT CAST(TO_CHAR(dt,'YYYYMMDD') AS INTEGER), dt, EXTRACT(year FROM dt),
  CASE WHEN EXTRACT(dow FROM dt)=0 THEN 7 ELSE EXTRACT(dow FROM dt) END,
  TRIM(TO_CHAR(dt,'Day')), EXTRACT(dow FROM dt) IN (0,6), 'B001', GETDATE()
 FROM (SELECT DATE '2019-01-01'+idx AS dt FROM ({NUMBERS}) nums WHERE idx<2557) days_src
-LEFT JOIN {prefix}date old ON old.full_date=days_src.dt WHERE old.date_key IS NULL""",
+LEFT JOIN {prefix}date AS existing_date ON existing_date.full_date=days_src.dt WHERE existing_date.date_key IS NULL""",
         f"""INSERT INTO {prefix}time
 SELECT hh*100+mm, CAST(LPAD(CAST(hh AS VARCHAR(2)),2,'0')||':'||
  LPAD(CAST(mm AS VARCHAR(2)),2,'0')||':00' AS TIME), hh, mm,
@@ -37,7 +37,7 @@ SELECT hh*100+mm, CAST(LPAD(CAST(hh AS VARCHAR(2)),2,'0')||':'||
  hh IN (11,12,17,18), 'B001', GETDATE()
 FROM (SELECT CAST(FLOOR(idx/60.0) AS INTEGER) AS hh, MOD(idx,60) AS mm
  FROM ({NUMBERS}) nums WHERE idx<1440) minutes_src
-LEFT JOIN {prefix}time old ON old.time_key=hh*100+mm WHERE old.time_key IS NULL"""]
+LEFT JOIN {prefix}time AS existing_time ON existing_time.time_key=hh*100+mm WHERE existing_time.time_key IS NULL"""]
 
 
 def source(name, batch, prefix):

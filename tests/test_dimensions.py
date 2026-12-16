@@ -21,6 +21,19 @@ class DimensionTests(unittest.TestCase):
             self.assertEqual(temp.split('(', 1)[1], source.removesuffix(' DISTSTYLE AUTO').split('(', 1)[1])
             self.assertNotRegex(temp.upper(), r'\b(?:DISTSTYLE|SORTKEY|ENCODE)\s+AUTO\b')
 
+    def test_calendar_aliases(self):
+        for prefix in ('ws_probe_', 'dw.dim_'):
+            for name,sql in zip(('date','time'), dim.calendars(prefix)):
+                self.assertIn(f'LEFT JOIN {prefix}{name} AS existing_{name} ON existing_{name}.', sql)
+                self.assertIn(f'WHERE existing_{name}.{name}_key IS NULL', sql)
+
+    def test_no_reserved_old_new(self):
+        sql = dim.rehearsal()
+        for batch in dim.DATES:
+            sql.extend(dim.dimensions(batch))
+        for statement in sql:
+            self.assertNotRegex(statement, r'(?i)\b(?:old|new)\b')
+
     def test_type_one(self):
         sql = '\n'.join(dim.dimensions('B001'))
         for name in dim.TYPE1:
