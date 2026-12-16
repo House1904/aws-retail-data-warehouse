@@ -52,6 +52,11 @@
         },
         "BucketName": {
           "Fn::Sub": "ws-retail-raw-${AWS::AccountId}"
+        },
+        "NotificationConfiguration": {
+          "EventBridgeConfiguration": {
+            "EventBridgeEnabled": true
+          }
         }
       }
     },
