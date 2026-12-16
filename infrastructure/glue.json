@@ -1,0 +1,162 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "GlueRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "glue.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "RetailBatchETL",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetBucketLocation",
+                    "s3:ListBucket"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-query-results-${AWS::AccountId}"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-quarantine-${AWS::AccountId}"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:GetObjectVersion"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B001/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B002/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B003/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B004/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B005/*"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-query-results-${AWS::AccountId}/glue/scripts/retail_etl.py"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:DeleteObject",
+                    "s3:AbortMultipartUpload"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-query-results-${AWS::AccountId}/glue/temp/*"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:PutObject",
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/reports/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-quarantine-${AWS::AccountId}/reports/*"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogGroup",
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "RetailJob": {
+      "Type": "AWS::Glue::Job",
+      "Properties": {
+        "Name": "ws-retail-etl",
+        "Role": {
+          "Fn::GetAtt": [
+            "GlueRole",
+            "Arn"
+          ]
+        },
+        "Command": {
+          "Name": "glueetl",
+          "ScriptLocation": {
+            "Fn::Sub": "s3://ws-retail-query-results-${AWS::AccountId}/glue/scripts/retail_etl.py"
+          },
+          "PythonVersion": "3"
+        },
+        "GlueVersion": "5.0",
+        "WorkerType": "G.1X",
+        "NumberOfWorkers": 2,
+        "Timeout": 10,
+        "MaxRetries": 0,
+        "ExecutionProperty": {
+          "MaxConcurrentRuns": 1
+        },
+        "DefaultArguments": {
+          "--TempDir": {
+            "Fn::Sub": "s3://ws-retail-query-results-${AWS::AccountId}/glue/temp/"
+          },
+          "--job-language": "python",
+          "--job-bookmark-option": "job-bookmark-disable"
+        }
+      }
+    }
+  }
+}
