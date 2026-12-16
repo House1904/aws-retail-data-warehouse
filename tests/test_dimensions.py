@@ -11,6 +11,16 @@ class DimensionTests(unittest.TestCase):
         for stmt in sql:
             self.assertNotRegex(stmt.lower(), r'\b(dw|audit)\.|(insert into|update|delete from) stg\.')
 
+    def test_temp_ddl_preserves_columns_without_auto(self):
+        ddl, _ = dim.db.plan(dim.db.DDL.read_text())
+        statements = dim.rehearsal()
+        for name in dim.COUNTS:
+            source = next(s for s in ddl if s.startswith('CREATE TABLE IF NOT EXISTS dw.dim_'+name+' ('))
+            temp = next(s for s in statements if s.startswith('CREATE TEMP TABLE ws_probe_'+name+' ('))
+            self.assertTrue(source.endswith(' DISTSTYLE AUTO'))
+            self.assertEqual(temp.split('(', 1)[1], source.removesuffix(' DISTSTYLE AUTO').split('(', 1)[1])
+            self.assertNotRegex(temp.upper(), r'\b(?:DISTSTYLE|SORTKEY|ENCODE)\s+AUTO\b')
+
     def test_type_one(self):
         sql = '\n'.join(dim.dimensions('B001'))
         for name in dim.TYPE1:

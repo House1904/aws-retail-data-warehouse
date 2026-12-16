@@ -126,6 +126,10 @@ def rehearsal():
     for name in COUNTS:
         start = 'CREATE TABLE IF NOT EXISTS dw.dim_'+name+' ('
         table = next(x for x in ddl if x.startswith(start))
+        # Redshift rejects explicit AUTO options on temporary tables.
+        table = table.removesuffix(' DISTSTYLE AUTO')
+        if re.search(r'\b(?:DISTSTYLE|SORTKEY|ENCODE)\s+AUTO\b', table, re.I):
+            raise ValueError('Unsupported AUTO option on temporary dimension '+name)
         sql.append(table.replace(start,'CREATE TEMP TABLE '+prefix+name+' (',1))
     sql.extend(dimensions('B001', prefix))
     sql.append(summary(prefix))

@@ -23,7 +23,9 @@ def execute(sql):
             seq = 'seq_'+stmt.split()[3]
             con.execute('CREATE SEQUENCE '+seq)
             stmt = stmt.replace('IDENTITY(1,1)', f"DEFAULT nextval('{seq}')")
-        con.execute(stmt.replace(' DISTSTYLE AUTO',''))
+        if stmt.startswith('CREATE TABLE IF NOT EXISTS stg.'):
+            stmt = stmt.removesuffix(' DISTSTYLE AUTO')
+        con.execute(stmt)
 
 
 def probe(root):
