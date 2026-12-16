@@ -1,0 +1,196 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "Control": {
+      "Type": "AWS::DynamoDB::Table",
+      "Properties": {
+        "TableName": "ws-retail-control",
+        "BillingMode": "PAY_PER_REQUEST",
+        "AttributeDefinitions": [
+          {
+            "AttributeName": "pk",
+            "AttributeType": "S"
+          }
+        ],
+        "KeySchema": [
+          {
+            "AttributeName": "pk",
+            "KeyType": "HASH"
+          }
+        ]
+      }
+    },
+    "Logs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/ws-retail-dispatcher",
+        "RetentionInDays": 7
+      }
+    },
+    "DispatcherRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "DispatcherRoleAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:PutItem",
+                    "dynamodb:DeleteItem"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Control",
+                      "Arn"
+                    ]
+                  },
+                  "Condition": {
+                    "ForAllValues:StringEquals": {
+                      "dynamodb:LeadingKeys": [
+                        "PROBE#LOCK"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Logs",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Dispatcher": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "ws-retail-dispatcher",
+        "Runtime": "python3.13",
+        "Handler": "index.handler",
+        "Timeout": 30,
+        "MemorySize": 256,
+        "Role": {
+          "Fn::GetAtt": [
+            "DispatcherRole",
+            "Arn"
+          ]
+        },
+        "Code": {
+          "ZipFile": "APPROVED = {'B001': '2d6b118becbdac944114be7ae9e54ad248b5df43c87f7c4d2e758adb690bb5a6', 'B002': '8606f944022a0726b0f19394c114cb0ae9b33932f97a623c47075bc8211d6cd8', 'B003': '8883c85eef47520bfca2e064e3fcd86f6ba1d9bccba715f7e85ae60cf010b9af', 'B004': '1fd6fb56ee15fc2e5e18f37fbd8110302ab9409b83c79c13b7d3e639e36aa7e5', 'B005': 'c84a6eb4bd132ea25dc31656c439cc8d78ca6d17cc67a9ef12b6bc09f29db37f'}\n\"\"\"V3 dispatcher. The generated template supplies APPROVED and deploys paused.\"\"\"\nimport json\nimport os\nimport time\n\nSLOT = 'LOCK#PIPELINE'\n\n\ndef reserve(table, key, owner, now):\n    try:\n        table.put_item(\n            Item={'pk': key, 'owner': owner, 'phase': 'RESERVED', 'since': now},\n            ConditionExpression='attribute_not_exists(pk) OR (#p = :r AND #t < :old)',\n            ExpressionAttributeNames={'#p': 'phase', '#t': 'since'},\n            ExpressionAttributeValues={':r': 'RESERVED', ':old': now - 120})\n        return True\n    except Exception as exc:\n        if getattr(exc, 'response', {}).get('Error', {}).get('Code') == 'ConditionalCheckFailedException':\n            return False\n        raise\n\n\ndef release(table, key, owner):\n    table.delete_item(Key={'pk': key}, ConditionExpression='#o = :o AND #p = :r',\n                      ExpressionAttributeNames={'#o': 'owner', '#p': 'phase'},\n                      ExpressionAttributeValues={':o': owner, ':r': 'RESERVED'})\n\n\ndef probe(table, owner, now):\n    key = 'PROBE#LOCK'\n    if not reserve(table, key, owner, now):\n        return {'state': 'PROBE_BUSY'}\n    try:\n        if reserve(table, key, owner + '-second', now):\n            raise RuntimeError('concurrent lock acquired')\n    finally:\n        release(table, key, owner)\n    return {'state': 'PROBE_OK'}\n\n\ndef parse(body, account, bucket):\n    event = json.loads(body)\n    detail = event['detail']\n    obj = detail['object']\n    key = obj['key']\n    batch = key.split('/')[0]\n    version = obj.get('version-id')\n    if (event['source'] != 'aws.s3' or event['detail-type'] != 'Object Created'\n            or event['account'] != account or event['region'] != 'ap-southeast-1'\n            or detail['bucket']['name'] != bucket or batch not in APPROVED\n            or key != batch + '/manifest.json' or not isinstance(version, str)\n            or version in ('', 'null')):\n        raise ValueError('unexpected manifest event')\n    return dict(batch_id=batch, bucket=bucket, key=key, version_id=version,\n                expected_sha256=APPROVED[batch], sequence_no=int(batch[1:]))\n\n\ndef dispatch(table, sqs, sf, env, owner, now):\n    if not reserve(table, SLOT, owner, now):\n        return {'state': 'BUSY'}\n    queue = env['QUEUE_URL']\n    held = True\n    try:\n        messages = sqs.receive_message(QueueUrl=queue, MaxNumberOfMessages=1,\n                                       WaitTimeSeconds=2).get('Messages', [])\n        if not messages:\n            return {'state': 'EMPTY'}\n        msg = messages[0]\n        data = parse(msg['Body'], env['ACCOUNT'], env['RAW_BUCKET'])\n        name = 'ws-' + data['batch_id'] + '-' + data['expected_sha256']\n        data.update(owner=owner, execution_name=name)\n        payload = json.dumps(data, sort_keys=True, separators=(',', ':'))\n        # Never expire a reservation once a start may have reached Step Functions.\n        held = False\n        table.update_item(Key={'pk': SLOT},\n            ConditionExpression='#o = :o AND #p = :r',\n            UpdateExpression='SET #p = :s, execution_name = :n, payload_json = :b',\n            ExpressionAttributeNames={'#o': 'owner', '#p': 'phase'},\n            ExpressionAttributeValues={':o': owner, ':r': 'RESERVED', ':s': 'STARTING',\n                                       ':n': name, ':b': payload})\n        execution = sf.start_execution(stateMachineArn=env['WORKFLOW_ARN'], name=name,\n                                       input=payload)['executionArn']\n        if not execution:\n            raise RuntimeError('unconfirmed handoff')\n        sqs.delete_message(QueueUrl=queue, ReceiptHandle=msg['ReceiptHandle'])\n        return {'state': 'STARTED', 'execution': execution}\n    finally:\n        if held:\n            release(table, SLOT, owner)\n\n\ndef handler(event, context):\n    import boto3\n    env = os.environ\n    owner = context.aws_request_id\n    now = int(time.time())\n    table = boto3.resource('dynamodb').Table(env['TABLE'])\n    if event == {'action': 'probe'}:\n        return probe(table, owner, now)\n    if (event != {'action': 'tick'} or env.get('MODE') != 'LIVE'\n            or not env.get('WORKFLOW_ARN')):\n        return {'state': 'PAUSED'}\n    return dispatch(table, boto3.client('sqs'), boto3.client('stepfunctions'), env, owner, now)\n"
+        },
+        "Environment": {
+          "Variables": {
+            "TABLE": {
+              "Ref": "Control"
+            },
+            "MODE": "PAUSED"
+          }
+        }
+      }
+    },
+    "ScheduleRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "scheduler.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnEquals": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ScheduleRoleAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "lambda:InvokeFunction",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Dispatcher",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Schedule": {
+      "Type": "AWS::Scheduler::Schedule",
+      "Properties": {
+        "Name": "ws-retail-dispatcher",
+        "State": "DISABLED",
+        "ScheduleExpression": "rate(1 minute)",
+        "FlexibleTimeWindow": {
+          "Mode": "OFF"
+        },
+        "Target": {
+          "Arn": {
+            "Fn::GetAtt": [
+              "Dispatcher",
+              "Arn"
+            ]
+          },
+          "RoleArn": {
+            "Fn::GetAtt": [
+              "ScheduleRole",
+              "Arn"
+            ]
+          },
+          "Input": "{\"action\":\"tick\"}",
+          "RetryPolicy": {
+            "MaximumRetryAttempts": 0
+          }
+        }
+      }
+    }
+  }
+}
