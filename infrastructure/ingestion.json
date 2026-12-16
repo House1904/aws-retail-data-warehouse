@@ -1,0 +1,240 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "Logs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/ws-retail-ingestion",
+        "RetentionInDays": 7
+      }
+    },
+    "Role": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "ws-retail-ingestion-role",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "RawIngestion",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:ListBucket",
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B001/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B002/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B003/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B004/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B005/*"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Logs",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Handler": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "ws-retail-ingestion",
+        "Runtime": "python3.13",
+        "MemorySize": 256,
+        "Timeout": 28,
+        "Handler": "index.handler",
+        "Role": {
+          "Fn::GetAtt": [
+            "Role",
+            "Arn"
+          ]
+        },
+        "Code": {
+          "ZipFile": "APPROVED = {'B001': '2d6b118becbdac944114be7ae9e54ad248b5df43c87f7c4d2e758adb690bb5a6', 'B002': '8606f944022a0726b0f19394c114cb0ae9b33932f97a623c47075bc8211d6cd8', 'B003': '8883c85eef47520bfca2e064e3fcd86f6ba1d9bccba715f7e85ae60cf010b9af', 'B004': '1fd6fb56ee15fc2e5e18f37fbd8110302ab9409b83c79c13b7d3e639e36aa7e5', 'B005': 'c84a6eb4bd132ea25dc31656c439cc8d78ca6d17cc67a9ef12b6bc09f29db37f'}\n\"\"\"Workshop API v1. The template embeds APPROVED (canonical manifest hashes).\"\"\"\nimport base64\nimport hashlib\nimport json\nimport os\n\ndef response(code, **fields):\n    return {'statusCode':code,'headers':{'content-type':'application/json','cache-control':'no-store'},\n            'body':json.dumps(fields)}\n\ndef status(err):\n    return getattr(err,'response',{}).get('ResponseMetadata',{}).get('HTTPStatusCode')\n\ndef head(s3,bucket,key):\n    try:\n        return s3.head_object(Bucket=bucket,Key=key,ChecksumMode='ENABLED')\n    except Exception as err:\n        if status(err)==404:\n            return None\n        raise\n\ndef checksum(raw):\n    return base64.b64encode(raw).decode('ascii')\n\ndef process(s3,bucket,route,manifest,approved):\n    if route not in ('POST /batches/init','POST /batches/complete'):\n        return response(404,error='unknown route')\n    if not isinstance(manifest,dict) or not isinstance(manifest.get('batch_id'),str):\n        return response(400,error='invalid batch')\n    batch=manifest['batch_id']\n    blob=(json.dumps(manifest,sort_keys=True,indent=2)+'\\n').encode()\n    sha=hashlib.sha256(blob)\n    if approved.get(batch)!=sha.hexdigest():\n        return response(409,error='manifest outside approved demo or changed')\n    key=batch+'/manifest.json'\n    def existing(obj):\n        if obj and obj.get('ChecksumSHA256')==checksum(sha.digest()):\n            return response(200,state='ALREADY_COMPLETE',batch=batch)\n        return response(409,error='manifest conflict')\n    current=head(s3,bucket,key)\n    if current:\n        return existing(current)\n    pending=[]\n    for entry in manifest['files']:\n        name=entry['key']\n        expected=checksum(bytes.fromhex(entry['sha256']))\n        obj=head(s3,bucket,name)\n        if obj:\n            if obj['ContentLength']!=entry['bytes'] or obj.get('ChecksumSHA256')!=expected:\n                return response(409,error='object conflict',key=name)\n            continue\n        if route.endswith('/complete'):\n            return response(409,error='missing object',key=name)\n        url=s3.generate_presigned_url('put_object',Params=dict(Bucket=bucket,Key=name,\n            ChecksumSHA256=expected,IfNoneMatch='*',ContentType='text/csv'),\n            ExpiresIn=900,HttpMethod='PUT')\n        pending.append(dict(key=name,url=url,headers={'Content-Type':'text/csv',\n            'If-None-Match':'*','x-amz-checksum-sha256':expected}))\n    if route.endswith('/init'):\n        return response(200,state='UPLOAD',uploads=pending,batch=batch)\n    try:\n        s3.put_object(Bucket=bucket,Key=key,Body=blob,ContentType='application/json',\n                      ChecksumSHA256=checksum(sha.digest()),IfNoneMatch='*')\n    except Exception as err:\n        if status(err)==412:\n            return existing(head(s3,bucket,key))\n        raise\n    return response(200,state='COMPLETE',batch=batch,manifest_sha256=sha.hexdigest())\n\ndef handler(event,context):\n    import boto3\n    from botocore.config import Config\n    body=event.get('body') or ''\n    if len(body)>32768:\n        return response(413,error='payload too large')\n    try:\n        if event.get('isBase64Encoded'):\n            body=base64.b64decode(body,validate=True)\n        manifest=json.loads(body)\n    except (ValueError,RecursionError):\n        return response(400,error='invalid JSON')\n    client=boto3.client('s3',region_name=os.environ['AWS_REGION'],\n        endpoint_url='https://s3.ap-southeast-1.amazonaws.com',\n        config=Config(signature_version='s3v4',s3={'addressing_style':'virtual'},\n                      retries={'total_max_attempts':2},connect_timeout=2,read_timeout=3))\n    try:\n        return process(client,os.environ['RAW_BUCKET'],event.get('routeKey',''),manifest,APPROVED)\n    except Exception as err:\n        print(context.aws_request_id,type(err).__name__,status(err))\n        return response(502,error='storage error',request_id=context.aws_request_id)\n"
+        },
+        "Environment": {
+          "Variables": {
+            "RAW_BUCKET": {
+              "Fn::Sub": "ws-retail-raw-${AWS::AccountId}"
+            }
+          }
+        }
+      }
+    },
+    "Api": {
+      "Type": "AWS::ApiGatewayV2::Api",
+      "Properties": {
+        "Name": "ws-retail-api",
+        "ProtocolType": "HTTP"
+      }
+    },
+    "Integration": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "Api"
+        },
+        "IntegrationType": "AWS_PROXY",
+        "IntegrationUri": {
+          "Fn::GetAtt": [
+            "Handler",
+            "Arn"
+          ]
+        },
+        "PayloadFormatVersion": "2.0",
+        "TimeoutInMillis": 29000
+      }
+    },
+    "InitRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "Api"
+        },
+        "RouteKey": "POST /batches/init",
+        "AuthorizationType": "AWS_IAM",
+        "Target": {
+          "Fn::Sub": "integrations/${Integration}"
+        }
+      }
+    },
+    "InitPermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "Handler"
+        },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "apigateway.amazonaws.com",
+        "SourceArn": {
+          "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/$default/POST/batches/init"
+        }
+      }
+    },
+    "CompleteRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "Api"
+        },
+        "RouteKey": "POST /batches/complete",
+        "AuthorizationType": "AWS_IAM",
+        "Target": {
+          "Fn::Sub": "integrations/${Integration}"
+        }
+      }
+    },
+    "CompletePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "Handler"
+        },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "apigateway.amazonaws.com",
+        "SourceArn": {
+          "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/$default/POST/batches/complete"
+        }
+      }
+    },
+    "Stage": {
+      "Type": "AWS::ApiGatewayV2::Stage",
+      "Properties": {
+        "ApiId": {
+          "Ref": "Api"
+        },
+        "StageName": "$default",
+        "AutoDeploy": true,
+        "DefaultRouteSettings": {
+          "ThrottlingRateLimit": 3,
+          "ThrottlingBurstLimit": 5
+        }
+      },
+      "DependsOn": [
+        "InitRoute",
+        "CompleteRoute"
+      ]
+    },
+    "InvokePolicy": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "Groups": [
+          "WS-Deployers"
+        ],
+        "PolicyName": "WS-RetailInvoke",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "execute-api:Invoke",
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/$default/POST/batches/init"
+                },
+                {
+                  "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/$default/POST/batches/complete"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "ApiUrl": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Api",
+          "ApiEndpoint"
+        ]
+      }
+    }
+  }
+}

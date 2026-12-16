@@ -1,0 +1,78 @@
+{
+  "batches": [
+    {
+      "batch": "B001",
+      "errors": [],
+      "expected": "ACCEPT",
+      "manifest_sha256": "2d6b118becbdac944114be7ae9e54ad248b5df43c87f7c4d2e758adb690bb5a6",
+      "quantity": 86786,
+      "revenue": "5375027.24",
+      "rows": 176124
+    },
+    {
+      "batch": "B002",
+      "errors": [],
+      "expected": "ACCEPT",
+      "manifest_sha256": "8606f944022a0726b0f19394c114cb0ae9b33932f97a623c47075bc8211d6cd8",
+      "quantity": 20972,
+      "revenue": "1311851.56",
+      "rows": 41773
+    },
+    {
+      "batch": "B003",
+      "errors": [],
+      "expected": "ACCEPT",
+      "manifest_sha256": "8883c85eef47520bfca2e064e3fcd86f6ba1d9bccba715f7e85ae60cf010b9af",
+      "quantity": 21512,
+      "revenue": "1341827.50",
+      "rows": 42248
+    },
+    {
+      "batch": "B004",
+      "errors": [],
+      "expected": "ACCEPT",
+      "manifest_sha256": "1fd6fb56ee15fc2e5e18f37fbd8110302ab9409b83c79c13b7d3e639e36aa7e5",
+      "rows": 3
+    },
+    {
+      "batch": "B005",
+      "errors": [
+        [
+          "customer_visit",
+          2,
+          "visit_range"
+        ],
+        [
+          "event",
+          2,
+          "event_range"
+        ],
+        [
+          "sales_detail",
+          2,
+          "invalid_quantity"
+        ],
+        [
+          "sales_detail",
+          3,
+          "orphan_product_id"
+        ],
+        [
+          "sales_detail",
+          4,
+          "duplicate_key"
+        ]
+      ],
+      "expected": "QUARANTINE",
+      "manifest_sha256": "c84a6eb4bd132ea25dc31656c439cc8d78ca6d17cc67a9ef12b6bc09f29db37f",
+      "rows": 7
+    }
+  ],
+  "committed_simulation": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "replay": "Reuse raw/B003/manifest.json unchanged"
+}
