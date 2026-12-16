@@ -1,4 +1,4 @@
-# WS-10 | Ánh xạ nguồn và thiết kế Redshift v1
+# WS | Ánh xạ nguồn và thiết kế Redshift v1
 
 Phạm vi gồm 11 CSV, 10 dimension, 4 fact và nhật ký commit. Áp dụng cho V3 Minimal tại Singapore. DDL tạo cấu trúc trống. Chạy 01_schema.sql trong database dành cho workshop. IF NOT EXISTS không sửa bảng đã tồn tại. Sau khi có ETL, chạy 02_checks.sql để đối soát. Không có thao tác xóa database.
 

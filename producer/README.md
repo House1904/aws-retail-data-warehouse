@@ -1,4 +1,4 @@
-# WS-10 | Batch đầu vào v1
+# WS | Batch đầu vào v1
 
 Dùng Python 3.10 trở lên, không cần thư viện ngoài hoặc tài khoản AWS. Mở terminal tại thư mục chứa batches.py sau khi giải nén.
 

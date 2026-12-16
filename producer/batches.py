@@ -1,4 +1,4 @@
-"""WS10 offline producer and acceptance tests. Python 3.10+, standard library."""
+"""WS offline producer and acceptance tests. Python 3.10+, standard library."""
 import argparse,csv,hashlib,json,re
 from datetime import date
 from decimal import Decimal

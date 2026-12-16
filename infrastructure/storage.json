@@ -24,15 +24,34 @@
         "Tags": [
           {
             "Key": "Project",
-            "Value": "WS10"
+            "Value": "WS"
           },
           {
             "Key": "Zone",
             "Value": "Raw"
+          },
+          {
+            "Key": "Environment",
+            "Value": "dev"
+          },
+          {
+            "Key": "Owner",
+            "Value": "LeVuHao"
+          },
+          {
+            "Key": "ManagedBy",
+            "Value": "CloudFormation"
+          },
+          {
+            "Key": "Workshop",
+            "Value": "FCAJ"
           }
         ],
         "VersioningConfiguration": {
           "Status": "Enabled"
+        },
+        "BucketName": {
+          "Fn::Sub": "ws-retail-raw-${AWS::AccountId}"
         }
       }
     },
@@ -59,13 +78,32 @@
         "Tags": [
           {
             "Key": "Project",
-            "Value": "WS10"
+            "Value": "WS"
           },
           {
             "Key": "Zone",
             "Value": "Validated"
+          },
+          {
+            "Key": "Environment",
+            "Value": "dev"
+          },
+          {
+            "Key": "Owner",
+            "Value": "LeVuHao"
+          },
+          {
+            "Key": "ManagedBy",
+            "Value": "CloudFormation"
+          },
+          {
+            "Key": "Workshop",
+            "Value": "FCAJ"
           }
-        ]
+        ],
+        "BucketName": {
+          "Fn::Sub": "ws-retail-validated-${AWS::AccountId}"
+        }
       }
     },
     "Quarantine": {
@@ -91,13 +129,32 @@
         "Tags": [
           {
             "Key": "Project",
-            "Value": "WS10"
+            "Value": "WS"
           },
           {
             "Key": "Zone",
             "Value": "Quarantine"
+          },
+          {
+            "Key": "Environment",
+            "Value": "dev"
+          },
+          {
+            "Key": "Owner",
+            "Value": "LeVuHao"
+          },
+          {
+            "Key": "ManagedBy",
+            "Value": "CloudFormation"
+          },
+          {
+            "Key": "Workshop",
+            "Value": "FCAJ"
           }
-        ]
+        ],
+        "BucketName": {
+          "Fn::Sub": "ws-retail-quarantine-${AWS::AccountId}"
+        }
       }
     },
     "QueryResults": {
@@ -123,13 +180,32 @@
         "Tags": [
           {
             "Key": "Project",
-            "Value": "WS10"
+            "Value": "WS"
           },
           {
             "Key": "Zone",
             "Value": "QueryResults"
+          },
+          {
+            "Key": "Environment",
+            "Value": "dev"
+          },
+          {
+            "Key": "Owner",
+            "Value": "LeVuHao"
+          },
+          {
+            "Key": "ManagedBy",
+            "Value": "CloudFormation"
+          },
+          {
+            "Key": "Workshop",
+            "Value": "FCAJ"
           }
-        ]
+        ],
+        "BucketName": {
+          "Fn::Sub": "ws-retail-query-results-${AWS::AccountId}"
+        }
       }
     }
   },

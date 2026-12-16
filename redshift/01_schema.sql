@@ -1,4 +1,4 @@
--- WS10 v1 | Empty database or matching schema only. No migrations.
+-- WS v1 | Empty database or matching schema only. No migrations.
 CREATE SCHEMA IF NOT EXISTS stg;
 CREATE SCHEMA IF NOT EXISTS dw;
 CREATE SCHEMA IF NOT EXISTS audit;
