@@ -1,0 +1,72 @@
+{
+  "Comment": "Fixed Redshift Serverless identity probe. Ignore caller SQL and credentials.",
+  "StartAt": "Initialize",
+  "TimeoutSeconds": 300,
+  "States": {
+    "Initialize": {
+      "Type": "Pass",
+      "Parameters": {"token.$": "States.UUID()"},
+      "Next": "Submit"
+    },
+    "Submit": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:redshiftdata:executeStatement",
+      "Parameters": {
+        "WorkgroupName": "ws-retail-wg",
+        "Database": "retail",
+        "ClientToken.$": "$.token",
+        "StatementName": "ws-retail-identity",
+        "Sql": "SELECT CAST(current_database() AS VARCHAR(128)) AS db_name, CAST(current_user AS VARCHAR(128)) AS db_user"
+      },
+      "ResultSelector": {"id.$":"$.Id"},
+      "ResultPath": "$.query",
+      "Next": "WaitForQuery"
+    },
+    "WaitForQuery": {"Type":"Wait","Seconds":5,"Next":"Describe"},
+    "Describe": {
+      "Type":"Task",
+      "Resource":"arn:aws:states:::aws-sdk:redshiftdata:describeStatement",
+      "Parameters":{"Id.$":"$.query.id"},
+      "ResultPath":"$.statement",
+      "Next":"CheckStatus"
+    },
+    "CheckStatus": {
+      "Type":"Choice",
+      "Choices":[
+        {"Variable":"$.statement.Status","StringEquals":"FINISHED","Next":"ReadIdentity"},
+        {"Variable":"$.statement.Status","StringEquals":"SUBMITTED","Next":"WaitForQuery"},
+        {"Variable":"$.statement.Status","StringEquals":"PICKED","Next":"WaitForQuery"},
+        {"Variable":"$.statement.Status","StringEquals":"STARTED","Next":"WaitForQuery"}
+      ],
+      "Default":"QueryFailed"
+    },
+    "ReadIdentity": {
+      "Type":"Task",
+      "Resource":"arn:aws:states:::aws-sdk:redshiftdata:getStatementResult",
+      "Parameters":{"Id.$":"$.query.id"},
+      "ResultPath":"$.result",
+      "Next":"CheckDatabase"
+    },
+    "CheckDatabase": {
+      "Type":"Choice",
+      "Choices":[{"And":[
+        {"Variable":"$.result.Records[0][0].StringValue","StringEquals":"retail"},
+        {"Variable":"$.result.Records[0][1].StringValue","IsPresent":true},
+        {"Not":{"Variable":"$.result.Records[0][1].StringValue","StringEquals":"wsadmin"}}
+      ],"Next":"Connected"}],
+      "Default":"IdentityMismatch"
+    },
+    "Connected": {
+      "Type":"Pass",
+      "Parameters":{
+        "state":"REDSHIFT_CONNECTED",
+        "statement_id.$":"$.query.id",
+        "database.$":"$.result.Records[0][0].StringValue",
+        "db_user.$":"$.result.Records[0][1].StringValue"
+      },
+      "End":true
+    },
+    "QueryFailed":{"Type":"Fail","Error":"RedshiftQueryFailed"},
+    "IdentityMismatch":{"Type":"Fail","Error":"UnexpectedDatabaseIdentity"}
+  }
+}

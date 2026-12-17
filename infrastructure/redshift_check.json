@@ -1,0 +1,96 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Parameters": {
+    "WorkgroupArn": {
+      "Type": "String",
+      "AllowedPattern": "arn:aws:redshift-serverless:ap-southeast-1:[0-9]{12}:workgroup/[a-f0-9-]{36}"
+    }
+  },
+  "Resources": {
+    "CheckRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "states.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnEquals": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:ws-retail-redshift-check"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "IdentityCheck",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "redshift-data:ExecuteStatement",
+                    "redshift-serverless:GetCredentials"
+                  ],
+                  "Resource": {
+                    "Ref": "WorkgroupArn"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "redshift-data:DescribeStatement",
+                    "redshift-data:GetStatementResult"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "RedshiftCheck": {
+      "Type": "AWS::StepFunctions::StateMachine",
+      "Properties": {
+        "StateMachineName": "ws-retail-redshift-check",
+        "StateMachineType": "STANDARD",
+        "RoleArn": {
+          "Fn::GetAtt": [
+            "CheckRole",
+            "Arn"
+          ]
+        },
+        "DefinitionString": "{\n  \"Comment\": \"Fixed Redshift Serverless identity probe. Ignore caller SQL and credentials.\",\n  \"StartAt\": \"Initialize\",\n  \"TimeoutSeconds\": 300,\n  \"States\": {\n    \"Initialize\": {\n      \"Type\": \"Pass\",\n      \"Parameters\": {\"token.$\": \"States.UUID()\"},\n      \"Next\": \"Submit\"\n    },\n    \"Submit\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"arn:aws:states:::aws-sdk:redshiftdata:executeStatement\",\n      \"Parameters\": {\n        \"WorkgroupName\": \"ws-retail-wg\",\n        \"Database\": \"retail\",\n        \"ClientToken.$\": \"$.token\",\n        \"StatementName\": \"ws-retail-identity\",\n        \"Sql\": \"SELECT CAST(current_database() AS VARCHAR(128)) AS db_name, CAST(current_user AS VARCHAR(128)) AS db_user\"\n      },\n      \"ResultSelector\": {\"id.$\":\"$.Id\"},\n      \"ResultPath\": \"$.query\",\n      \"Next\": \"WaitForQuery\"\n    },\n    \"WaitForQuery\": {\"Type\":\"Wait\",\"Seconds\":5,\"Next\":\"Describe\"},\n    \"Describe\": {\n      \"Type\":\"Task\",\n      \"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:describeStatement\",\n      \"Parameters\":{\"Id.$\":\"$.query.id\"},\n      \"ResultPath\":\"$.statement\",\n      \"Next\":\"CheckStatus\"\n    },\n    \"CheckStatus\": {\n      \"Type\":\"Choice\",\n      \"Choices\":[\n        {\"Variable\":\"$.statement.Status\",\"StringEquals\":\"FINISHED\",\"Next\":\"ReadIdentity\"},\n        {\"Variable\":\"$.statement.Status\",\"StringEquals\":\"SUBMITTED\",\"Next\":\"WaitForQuery\"},\n        {\"Variable\":\"$.statement.Status\",\"StringEquals\":\"PICKED\",\"Next\":\"WaitForQuery\"},\n        {\"Variable\":\"$.statement.Status\",\"StringEquals\":\"STARTED\",\"Next\":\"WaitForQuery\"}\n      ],\n      \"Default\":\"QueryFailed\"\n    },\n    \"ReadIdentity\": {\n      \"Type\":\"Task\",\n      \"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:getStatementResult\",\n      \"Parameters\":{\"Id.$\":\"$.query.id\"},\n      \"ResultPath\":\"$.result\",\n      \"Next\":\"CheckDatabase\"\n    },\n    \"CheckDatabase\": {\n      \"Type\":\"Choice\",\n      \"Choices\":[{\"And\":[\n        {\"Variable\":\"$.result.Records[0][0].StringValue\",\"StringEquals\":\"retail\"},\n        {\"Variable\":\"$.result.Records[0][1].StringValue\",\"IsPresent\":true},\n        {\"Not\":{\"Variable\":\"$.result.Records[0][1].StringValue\",\"StringEquals\":\"wsadmin\"}}\n      ],\"Next\":\"Connected\"}],\n      \"Default\":\"IdentityMismatch\"\n    },\n    \"Connected\": {\n      \"Type\":\"Pass\",\n      \"Parameters\":{\n        \"state\":\"REDSHIFT_CONNECTED\",\n        \"statement_id.$\":\"$.query.id\",\n        \"database.$\":\"$.result.Records[0][0].StringValue\",\n        \"db_user.$\":\"$.result.Records[0][1].StringValue\"\n      },\n      \"End\":true\n    },\n    \"QueryFailed\":{\"Type\":\"Fail\",\"Error\":\"RedshiftQueryFailed\"},\n    \"IdentityMismatch\":{\"Type\":\"Fail\",\"Error\":\"UnexpectedDatabaseIdentity\"}\n  }\n}\n"
+      }
+    }
+  },
+  "Outputs": {
+    "CheckArn": {
+      "Value": {
+        "Ref": "RedshiftCheck"
+      }
+    }
+  }
+}
