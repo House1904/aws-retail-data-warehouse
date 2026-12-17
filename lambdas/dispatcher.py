@@ -5,6 +5,7 @@ import time
 
 if __package__:
     from .dispatch_gate import classify
+    from .dispatch_claim import prepare, request
 
 SLOT = 'LOCK#PIPELINE'
 LEDGER = 'STATE#PIPELINE'
@@ -70,7 +71,7 @@ def ledger(table):
     return row
 
 
-def decision(row, s3, bucket, batch, version=None):
+def manifest(s3, bucket, batch, version=None):
     request = dict(Bucket=bucket, Key=batch+'/manifest.json')
     if version is not None:
         request['VersionId'] = version
@@ -82,6 +83,11 @@ def decision(row, s3, bucket, batch, version=None):
     actual = obj.get('VersionId')
     if version is not None and version != actual:
         raise ValueError('Unexpected S3 version')
+    return actual, data
+
+
+def decision(row, s3, bucket, batch):
+    actual, data = manifest(s3, bucket, batch)
     return classify(row, APPROVED, batch, actual, data)
 
 
@@ -96,9 +102,80 @@ def audit(table, s3, bucket):
                 decisions=routes, ready=sum(v == 'READY' for v in routes.values()))
 
 
-def dispatch(table, sqs, sf, env, owner, now, s3):
+def execution_arn(workflow, name):
+    if workflow.count(':') != 6 or ':stateMachine:' not in workflow:
+        raise ValueError('Expected unqualified state machine ARN')
+    return workflow.replace(':stateMachine:', ':execution:') + ':' + name
+
+
+def confirm(table, slot, arn):
+    table.update_item(Key={'pk': SLOT},
+        ConditionExpression='#o=:o AND #p=:s AND execution_name=:n AND payload_json=:b',
+        UpdateExpression='SET #p=:r, execution_arn=:a',
+        ExpressionAttributeNames={'#o':'owner','#p':'phase'},
+        ExpressionAttributeValues={':o':slot['owner'], ':s':'STARTING', ':n':slot['execution_name'],
+            ':b':slot['payload_json'], ':r':'STARTED', ':a':arn})
+
+
+def start(table, sf, workflow, slot):
+    name, payload = slot['execution_name'], slot['payload_json']
+    arn = execution_arn(workflow, name)
+    try:
+        result = sf.start_execution(stateMachineArn=workflow, name=name, input=payload)
+    except Exception as exc:
+        if getattr(exc, 'response', {}).get('Error', {}).get('Code')=='ExecutionAlreadyExists':
+            return {'state':'CHECK_PENDING'}
+        raise
+    if result.get('executionArn') != arn:
+        raise RuntimeError('Unconfirmed handoff')
+    confirm(table, slot, arn)
+    return {'state':'STARTED', 'execution':arn}
+
+
+def recover(table, sf, env, now):
+    slot = read_state(table, SLOT)
+    if not slot or slot['phase']!='STARTING':
+        return {'state':'BUSY'}
+    workflow = env['WORKFLOW_ARN']
+    if slot.get('workflow_arn') != workflow:
+        raise ValueError('Unexpected workflow')
+    payload = slot['payload_json']
+    event = json.loads(payload)
+    batch = event['batch_id']
+    row = ledger(table)
+    entry = row['batches'][batch]
+    name = 'ws-'+batch+'-'+APPROVED[batch]
+    expected = dict(batch_id=batch, sequence_no=int(batch[1:]), bucket=env['RAW_BUCKET'],
+                    key=batch+'/manifest.json', version_id=entry['manifest_version'],
+                    expected_sha256=APPROVED[batch], owner=slot['owner'], execution_name=name)
+    if (slot['execution_name']!=name or entry['owner']!=slot['owner']
+            or entry['state']!='IN_PROGRESS' or entry['sha256']!=APPROVED[batch]
+            or row['committed']+1!=expected['sequence_no']
+            or payload!=json.dumps(expected,sort_keys=True,separators=(',',':'))):
+        raise ValueError('Inconsistent claim')
+    arn = execution_arn(workflow,name)
+    try:
+        found = sf.describe_execution(executionArn=arn)
+    except Exception as exc:
+        if getattr(exc,'response',{}).get('Error',{}).get('Code')!='ExecutionDoesNotExist':
+            raise
+        age = now-slot['since']
+        if age < 60:
+            return {'state':'CHECK_PENDING'}
+        if age > 900:
+            return {'state':'REVIEW'}
+        if read_state(table,SLOT)!=slot or ledger(table)!=row:
+            return {'state':'CHECK_PENDING'}
+        return start(table,sf,workflow,slot)
+    if (found['executionArn']!=arn or found['stateMachineArn']!=workflow or found['input']!=payload):
+        raise ValueError('Execution mismatch')
+    confirm(table,slot,arn)
+    return {'state':'RECOVERED','execution':arn,'status':found['status']}
+
+
+def dispatch(table, sqs, sf, env, owner, now, s3, db=None):
     if not reserve(table, SLOT, owner, now):
-        return {'state': 'BUSY'}
+        return recover(table, sf, env, now)
     queue = env['QUEUE_URL']
     held = True
     try:
@@ -109,28 +186,17 @@ def dispatch(table, sqs, sf, env, owner, now, s3):
         msg = messages[0]
         data = parse(msg['Body'], env['ACCOUNT'], env['RAW_BUCKET'])
         row = ledger(table)
-        route = decision(row, s3, data['bucket'], data['batch_id'], data['version_id'])
+        version, blob = manifest(s3,data['bucket'],data['batch_id'],data['version_id'])
+        route, plan = prepare(row,SLOT,APPROVED,data['batch_id'],version,blob,data['bucket'],owner)
         if route != 'READY':
-            return {'state': route, 'batch_id': data['batch_id']}
-        if ledger(table) != row:
-            raise RuntimeError('Control state changed before handoff')
-        name = 'ws-' + data['batch_id'] + '-' + data['expected_sha256']
-        data.update(owner=owner, execution_name=name)
-        payload = json.dumps(data, sort_keys=True, separators=(',', ':'))
-        # Never expire a reservation once a start may have reached Step Functions.
+            return {'state':route,'batch_id':data['batch_id']}
+        workflow = env['WORKFLOW_ARN']
+        execution_arn(workflow,plan['name'])
+        tx = request(env['TABLE'],plan,workflow)
+        # A transport error may hide a committed transaction. Never release STARTING.
         held = False
-        table.update_item(Key={'pk': SLOT},
-            ConditionExpression='#o = :o AND #p = :r',
-            UpdateExpression='SET #p = :s, execution_name = :n, payload_json = :b',
-            ExpressionAttributeNames={'#o': 'owner', '#p': 'phase'},
-            ExpressionAttributeValues={':o': owner, ':r': 'RESERVED', ':s': 'STARTING',
-                                       ':n': name, ':b': payload})
-        execution = sf.start_execution(stateMachineArn=env['WORKFLOW_ARN'], name=name,
-                                       input=payload)['executionArn']
-        if not execution:
-            raise RuntimeError('unconfirmed handoff')
-        # A start alone cannot confirm a durable warehouse outcome. Leave the event pending.
-        return {'state': 'STARTED', 'execution': execution}
+        db.transact_write_items(**tx)
+        return start(table,sf,workflow,dict(owner=owner,execution_name=plan['name'],payload_json=plan['payload']))
     finally:
         if held:
             release(table, SLOT, owner)
@@ -149,4 +215,5 @@ def handler(event, context):
     if (event != {'action': 'tick'} or env.get('MODE') != 'LIVE'
             or not env.get('WORKFLOW_ARN')):
         return {'state': 'PAUSED'}
-    return dispatch(table, boto3.client('sqs'), boto3.client('stepfunctions'), env, owner, now, boto3.client('s3'))
+    return dispatch(table, boto3.client('sqs'), boto3.client('stepfunctions'), env, owner, now,
+                    boto3.client('s3'), boto3.client('dynamodb'))

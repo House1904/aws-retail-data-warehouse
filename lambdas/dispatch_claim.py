@@ -21,7 +21,7 @@ def prepare(row, slot_key, approved, batch, version, blob, bucket, owner):
                       payload=json.dumps(event,sort_keys=True,separators=(',',':')))
 
 
-def request(table,plan):
+def request(table,plan,workflow=None):
     from boto3.dynamodb.types import TypeSerializer
     enc=TypeSerializer().serialize
     items=[
@@ -37,5 +37,9 @@ def request(table,plan):
             ExpressionAttributeNames={'#r':'rev','#c':'committed','#b':'batches','#id':plan['batch']},
             ExpressionAttributeValues={':rev':enc(plan['rev']),':prior':enc(plan['committed']),
                                        ':entry':enc(plan['entry']),':one':enc(1)})}]
+    if workflow:
+        slot=items[0]['Update']
+        slot['UpdateExpression'] += ', workflow_arn=:wf'
+        slot['ExpressionAttributeValues'][':wf']=enc(workflow)
     token=hashlib.sha256(json.dumps(items,sort_keys=True).encode()).hexdigest()[:36]
     return dict(TransactItems=items,ClientRequestToken=token)
