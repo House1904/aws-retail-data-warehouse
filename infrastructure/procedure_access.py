@@ -88,7 +88,7 @@ def run(session, action):
         print(*create[-2:], sep='\n')
     if action == 'preview':
         print('PROCEDURE_ACCESS_PREVIEW_OK', 'VERIFY_ONLY' if exists else 'NEW_SCHEMA')
-        return
+        return bool(exists)
     # Never replace or repair existing objects. A concurrent CREATE fails the batch.
     sqls = probe if exists else create + probe
     sid = api.batch_execute_statement(**conn, Sqls=sqls)['Id']

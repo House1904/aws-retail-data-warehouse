@@ -12,7 +12,10 @@ def read(path):
 PROBE = 'workflow-identity-v1'
 
 
-def definition():
+CALL_NAME = 'workflow-call-v1'
+
+
+def definition(include_call=True):
     flow = json.loads(read('step-functions/validate.asl.json'))
     probe = json.loads(read('step-functions/redshift_check.asl.json'))
     states = flow['States']
@@ -28,6 +31,19 @@ def definition():
         ], 'Next': probe['StartAt']
     }], Default=flow['StartAt'])
     flow['StartAt'] = 'RouteIdentity'
+    if include_call:
+        call = json.loads(read('step-functions/procedure_probe.asl.json'))
+        if set(states).intersection(call['States']):
+            raise ValueError('Duplicate procedure state')
+        states.update(call['States'])
+        states['RouteIdentity']['Choices'].append({
+            'And': [
+                {'Variable': '$$.Execution.Name', 'StringEquals': CALL_NAME},
+                {'Variable': '$.procedure_probe', 'IsPresent': True},
+                {'Variable': '$.procedure_probe', 'BooleanEquals': True},
+                {'Variable': '$.batch_id', 'IsPresent': False}
+            ], 'Next': call['StartAt']
+        })
     return json.dumps(flow, separators=(',', ':'))
 
 

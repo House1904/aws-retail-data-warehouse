@@ -1,0 +1,54 @@
+{
+  "StartAt": "PrepareCall",
+  "States": {
+    "PrepareCall": {
+      "Type": "Pass",
+      "Parameters": {"token.$": "States.UUID()"},
+      "Next": "SubmitCall"
+    },
+    "SubmitCall": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:redshiftdata:executeStatement",
+      "Parameters": {
+        "WorkgroupName": "ws-retail-wg",
+        "Database": "retail",
+        "StatementName": "ws-retail-procedure-probe",
+        "ClientToken.$": "$.token",
+        "Sql": "CALL ws_etl.sp_access_probe()"
+      },
+      "ResultSelector": {"id.$": "$.Id"},
+      "ResultPath": "$.query",
+      "Next": "WaitForCall"
+    },
+    "WaitForCall": {"Type": "Wait", "Seconds": 5, "Next": "DescribeCall"},
+    "DescribeCall": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:redshiftdata:describeStatement",
+      "Parameters": {"Id.$": "$.query.id"},
+      "ResultPath": "$.statement",
+      "Next": "CheckCall"
+    },
+    "CheckCall": {
+      "Type": "Choice",
+      "Choices": [
+        {"Variable": "$.statement.Status", "StringEquals": "FINISHED", "Next": "CallComplete"},
+        {"Variable": "$.statement.Status", "StringEquals": "SUBMITTED", "Next": "WaitForCall"},
+        {"Variable": "$.statement.Status", "StringEquals": "PICKED", "Next": "WaitForCall"},
+        {"Variable": "$.statement.Status", "StringEquals": "STARTED", "Next": "WaitForCall"}
+      ],
+      "Default": "CallFailed"
+    },
+    "CallComplete": {
+      "Type": "Pass",
+      "Parameters": {
+        "state": "PROCEDURE_CALLED",
+        "statement_id.$": "$.query.id",
+        "status.$": "$.statement.Status",
+        "database.$": "$.statement.Database",
+        "sql.$": "$.statement.QueryString"
+      },
+      "End": true
+    },
+    "CallFailed": {"Type": "Fail", "Error": "ProcedureCallFailed"}
+  }
+}
