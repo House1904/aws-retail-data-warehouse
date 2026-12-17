@@ -9,6 +9,28 @@ def read(path):
     return (ROOT/path).read_text(encoding='utf-8')
 
 
+PROBE = 'workflow-identity-v1'
+
+
+def definition():
+    flow = json.loads(read('step-functions/validate.asl.json'))
+    probe = json.loads(read('step-functions/redshift_check.asl.json'))
+    states = flow['States']
+    if set(states).intersection(probe['States']) or 'RouteIdentity' in states:
+        raise ValueError('Duplicate state')
+    states.update(probe['States'])
+    states['RouteIdentity'] = dict(Type='Choice', Choices=[{
+        'And': [
+            {'Variable': '$$.Execution.Name', 'StringEquals': PROBE},
+            {'Variable': '$.identity_probe', 'IsPresent': True},
+            {'Variable': '$.identity_probe', 'BooleanEquals': True},
+            {'Variable': '$.batch_id', 'IsPresent': False}
+        ], 'Next': probe['StartAt']
+    }], Default=flow['StartAt'])
+    flow['StartAt'] = 'RouteIdentity'
+    return json.dumps(flow, separators=(',', ':'))
+
+
 def generate():
     resources = {}
 
@@ -59,11 +81,23 @@ def generate():
         allow('lambda:InvokeFunction', [arn('Validator'), arn('Reader')]),
         allow(['glue:StartJobRun', 'glue:GetJobRun', 'glue:GetJobRuns', 'glue:BatchStopJobRun'],
               {'Fn::Sub': 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/ws-retail-etl'})])
+    props = resources['WorkflowRole']['Properties']
+    props['AssumeRolePolicyDocument']['Statement'][0]['Condition'] = {
+        'StringEquals': {'aws:SourceAccount': {'Ref': 'AWS::AccountId'}},
+        'ArnEquals': {'aws:SourceArn': {'Fn::Sub':
+            'arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:ws-retail-workflow'}}}
+    props['Policies'][0]['PolicyDocument']['Statement'].extend([
+        allow(['redshift-data:ExecuteStatement', 'redshift-serverless:GetCredentials'],
+              {'Ref': 'WorkgroupArn'}),
+        dict(allow(['redshift-data:DescribeStatement', 'redshift-data:GetStatementResult'], '*'),
+             Condition={'StringEquals': {'aws:RequestedRegion': {'Ref': 'AWS::Region'}}})])
     add('Workflow', 'StepFunctions::StateMachine', StateMachineName='ws-retail-workflow',
         StateMachineType='STANDARD', RoleArn=arn('WorkflowRole'),
-        DefinitionString=read('step-functions/validate.asl.json'),
+        DefinitionString=definition(),
         DefinitionSubstitutions={'ValidatorArn': arn('Validator'), 'ReaderArn': arn('Reader')})
     return dict(AWSTemplateFormatVersion='2010-09-09', Resources=resources,
+                Parameters={'WorkgroupArn': dict(Type='String', AllowedPattern=
+                    'arn:aws:redshift-serverless:ap-southeast-1:472158500761:workgroup/[a-f0-9-]{36}')},
                 Outputs={'WorkflowArn': {'Value': {'Ref':'Workflow'}}})
 
 

@@ -210,7 +210,19 @@
               "Principal": {
                 "Service": "states.amazonaws.com"
               },
-              "Action": "sts:AssumeRole"
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnEquals": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:ws-retail-workflow"
+                  }
+                }
+              }
             }
           ]
         },
@@ -249,6 +261,31 @@
                   "Resource": {
                     "Fn::Sub": "arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/ws-retail-etl"
                   }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "redshift-data:ExecuteStatement",
+                    "redshift-serverless:GetCredentials"
+                  ],
+                  "Resource": {
+                    "Ref": "WorkgroupArn"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "redshift-data:DescribeStatement",
+                    "redshift-data:GetStatementResult"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
                 }
               ]
             }
@@ -267,7 +304,7 @@
             "Arn"
           ]
         },
-        "DefinitionString": "{\n  \"StartAt\": \"ValidateManifest\",\n  \"TimeoutSeconds\": 1200,\n  \"States\": {\n    \"ValidateManifest\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"${ValidatorArn}\",\n      \"TimeoutSeconds\": 75,\n      \"ResultPath\": \"$.validation\",\n      \"Retry\": [{\n        \"ErrorEquals\": [\"Lambda.ServiceException\", \"Lambda.AWSLambdaException\", \"Lambda.SdkClientException\", \"Lambda.TooManyRequestsException\"],\n        \"IntervalSeconds\": 2, \"MaxAttempts\": 2, \"BackoffRate\": 2\n      }],\n      \"Catch\": [{\"ErrorEquals\": [\"States.ALL\"], \"Next\": \"ValidatorError\"}],\n      \"Next\": \"CheckResult\"\n    },\n    \"CheckResult\": {\n      \"Type\": \"Choice\",\n      \"Choices\": [{\"Variable\": \"$.validation.state\", \"StringEquals\": \"VALIDATED\", \"Next\": \"PrepareRun\"}],\n      \"Default\": \"Rejected\"\n    },\n    \"PrepareRun\": {\n      \"Type\": \"Pass\",\n      \"Parameters\": {\"run.$\": \"States.UUID()\"},\n      \"ResultPath\": \"$.etl\",\n      \"Next\": \"RunGlueJob\"\n    },\n    \"RunGlueJob\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"arn:aws:states:::glue:startJobRun.sync\",\n      \"Parameters\": {\n        \"JobName\": \"ws-retail-etl\",\n        \"Arguments\": {\n          \"--BATCH_ID.$\": \"$.validation.batch_id\",\n          \"--MANIFEST_VERSION.$\": \"$.validation.manifest_version\",\n          \"--RUN_TOKEN.$\": \"$.etl.run\"\n        }\n      },\n      \"TimeoutSeconds\": 900,\n      \"ResultPath\": \"$.glue\",\n      \"Catch\": [{\"ErrorEquals\": [\"States.ALL\"], \"ResultPath\": \"$.failure\", \"Next\": \"ETLError\"}],\n      \"Next\": \"ReadQualityReport\"\n    },\n    \"ReadQualityReport\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"${ReaderArn}\",\n      \"Parameters\": {\"validation.$\": \"$.validation\", \"run.$\": \"$.etl.run\"},\n      \"TimeoutSeconds\": 40,\n      \"ResultPath\": \"$.quality\",\n      \"Catch\": [{\"ErrorEquals\": [\"States.ALL\"], \"ResultPath\": \"$.failure\", \"Next\": \"ReportError\"}],\n      \"Next\": \"CheckDataQuality\"\n    },\n    \"CheckDataQuality\": {\n      \"Type\": \"Choice\",\n      \"Choices\": [\n        {\"Variable\": \"$.quality.state\", \"StringEquals\": \"VALIDATED\", \"Next\": \"ETLPassed\"},\n        {\"Variable\": \"$.quality.state\", \"StringEquals\": \"QUARANTINED\", \"Next\": \"Quarantined\"}\n      ],\n      \"Default\": \"ReportError\"\n    },\n    \"ETLPassed\": {\"Type\": \"Succeed\"},\n    \"Quarantined\": {\"Type\": \"Succeed\"},\n    \"ETLError\": {\"Type\": \"Fail\", \"Error\": \"GlueJobFailed\"},\n    \"ReportError\": {\"Type\": \"Fail\", \"Error\": \"QualityReportError\"},\n    \"Rejected\": {\"Type\": \"Fail\", \"Error\": \"ManifestRejected\", \"CausePath\": \"$.validation.reason\"},\n    \"ValidatorError\": {\"Type\": \"Fail\", \"Error\": \"ValidatorError\", \"Cause\": \"Inspect execution history and Lambda logs\"}\n  }\n}\n",
+        "DefinitionString": "{\"StartAt\":\"RouteIdentity\",\"TimeoutSeconds\":1200,\"States\":{\"ValidateManifest\":{\"Type\":\"Task\",\"Resource\":\"${ValidatorArn}\",\"TimeoutSeconds\":75,\"ResultPath\":\"$.validation\",\"Retry\":[{\"ErrorEquals\":[\"Lambda.ServiceException\",\"Lambda.AWSLambdaException\",\"Lambda.SdkClientException\",\"Lambda.TooManyRequestsException\"],\"IntervalSeconds\":2,\"MaxAttempts\":2,\"BackoffRate\":2}],\"Catch\":[{\"ErrorEquals\":[\"States.ALL\"],\"Next\":\"ValidatorError\"}],\"Next\":\"CheckResult\"},\"CheckResult\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.validation.state\",\"StringEquals\":\"VALIDATED\",\"Next\":\"PrepareRun\"}],\"Default\":\"Rejected\"},\"PrepareRun\":{\"Type\":\"Pass\",\"Parameters\":{\"run.$\":\"States.UUID()\"},\"ResultPath\":\"$.etl\",\"Next\":\"RunGlueJob\"},\"RunGlueJob\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::glue:startJobRun.sync\",\"Parameters\":{\"JobName\":\"ws-retail-etl\",\"Arguments\":{\"--BATCH_ID.$\":\"$.validation.batch_id\",\"--MANIFEST_VERSION.$\":\"$.validation.manifest_version\",\"--RUN_TOKEN.$\":\"$.etl.run\"}},\"TimeoutSeconds\":900,\"ResultPath\":\"$.glue\",\"Catch\":[{\"ErrorEquals\":[\"States.ALL\"],\"ResultPath\":\"$.failure\",\"Next\":\"ETLError\"}],\"Next\":\"ReadQualityReport\"},\"ReadQualityReport\":{\"Type\":\"Task\",\"Resource\":\"${ReaderArn}\",\"Parameters\":{\"validation.$\":\"$.validation\",\"run.$\":\"$.etl.run\"},\"TimeoutSeconds\":40,\"ResultPath\":\"$.quality\",\"Catch\":[{\"ErrorEquals\":[\"States.ALL\"],\"ResultPath\":\"$.failure\",\"Next\":\"ReportError\"}],\"Next\":\"CheckDataQuality\"},\"CheckDataQuality\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.quality.state\",\"StringEquals\":\"VALIDATED\",\"Next\":\"ETLPassed\"},{\"Variable\":\"$.quality.state\",\"StringEquals\":\"QUARANTINED\",\"Next\":\"Quarantined\"}],\"Default\":\"ReportError\"},\"ETLPassed\":{\"Type\":\"Succeed\"},\"Quarantined\":{\"Type\":\"Succeed\"},\"ETLError\":{\"Type\":\"Fail\",\"Error\":\"GlueJobFailed\"},\"ReportError\":{\"Type\":\"Fail\",\"Error\":\"QualityReportError\"},\"Rejected\":{\"Type\":\"Fail\",\"Error\":\"ManifestRejected\",\"CausePath\":\"$.validation.reason\"},\"ValidatorError\":{\"Type\":\"Fail\",\"Error\":\"ValidatorError\",\"Cause\":\"Inspect execution history and Lambda logs\"},\"Initialize\":{\"Type\":\"Pass\",\"Parameters\":{\"token.$\":\"States.UUID()\"},\"Next\":\"Submit\"},\"Submit\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:executeStatement\",\"Parameters\":{\"WorkgroupName\":\"ws-retail-wg\",\"Database\":\"retail\",\"ClientToken.$\":\"$.token\",\"StatementName\":\"ws-retail-identity\",\"Sql\":\"SELECT CAST(current_database() AS VARCHAR(128)) AS db_name, CAST(current_user AS VARCHAR(128)) AS db_user\"},\"ResultSelector\":{\"id.$\":\"$.Id\"},\"ResultPath\":\"$.query\",\"Next\":\"WaitForQuery\"},\"WaitForQuery\":{\"Type\":\"Wait\",\"Seconds\":5,\"Next\":\"Describe\"},\"Describe\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:describeStatement\",\"Parameters\":{\"Id.$\":\"$.query.id\"},\"ResultPath\":\"$.statement\",\"Next\":\"CheckStatus\"},\"CheckStatus\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"FINISHED\",\"Next\":\"ReadIdentity\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"SUBMITTED\",\"Next\":\"WaitForQuery\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"PICKED\",\"Next\":\"WaitForQuery\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"STARTED\",\"Next\":\"WaitForQuery\"}],\"Default\":\"QueryFailed\"},\"ReadIdentity\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:getStatementResult\",\"Parameters\":{\"Id.$\":\"$.query.id\"},\"ResultPath\":\"$.result\",\"Next\":\"CheckDatabase\"},\"CheckDatabase\":{\"Type\":\"Choice\",\"Choices\":[{\"And\":[{\"Variable\":\"$.result.Records[0][0].StringValue\",\"StringEquals\":\"retail\"},{\"Variable\":\"$.result.Records[0][1].StringValue\",\"IsPresent\":true},{\"Not\":{\"Variable\":\"$.result.Records[0][1].StringValue\",\"StringEquals\":\"wsadmin\"}}],\"Next\":\"Connected\"}],\"Default\":\"IdentityMismatch\"},\"Connected\":{\"Type\":\"Pass\",\"Parameters\":{\"state\":\"REDSHIFT_CONNECTED\",\"statement_id.$\":\"$.query.id\",\"database.$\":\"$.result.Records[0][0].StringValue\",\"db_user.$\":\"$.result.Records[0][1].StringValue\"},\"End\":true},\"QueryFailed\":{\"Type\":\"Fail\",\"Error\":\"RedshiftQueryFailed\"},\"IdentityMismatch\":{\"Type\":\"Fail\",\"Error\":\"UnexpectedDatabaseIdentity\"},\"RouteIdentity\":{\"Type\":\"Choice\",\"Choices\":[{\"And\":[{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"workflow-identity-v1\"},{\"Variable\":\"$.identity_probe\",\"IsPresent\":true},{\"Variable\":\"$.identity_probe\",\"BooleanEquals\":true},{\"Variable\":\"$.batch_id\",\"IsPresent\":false}],\"Next\":\"Initialize\"}],\"Default\":\"ValidateManifest\"}}}",
         "DefinitionSubstitutions": {
           "ValidatorArn": {
             "Fn::GetAtt": [
@@ -283,6 +320,12 @@
           }
         }
       }
+    }
+  },
+  "Parameters": {
+    "WorkgroupArn": {
+      "Type": "String",
+      "AllowedPattern": "arn:aws:redshift-serverless:ap-southeast-1:472158500761:workgroup/[a-f0-9-]{36}"
     }
   },
   "Outputs": {
