@@ -156,14 +156,14 @@ class StageTests(unittest.TestCase):
         self.assertFalse(any('GRANT ASSUMEROLE' in q or 'REVOKE ASSUMEROLE' in q for q in ddl))
         self.assertIn(sp.copy_check(ARN),ddl[8])
         self.assertIn('THEN 1 ELSE 0 END',ddl[8])
-        self.assertTrue(ddl[9].startswith('CREATE PROCEDURE'))
+        self.assertTrue(ddl[11].startswith('CREATE PROCEDURE'))
         self.assertIn('GRANT ASSUMEROLE',sp.install(USER,ARN)[8])
         self.assertEqual(ddl[8:],sp.install(USER,ARN)[9:])
 
     def test_owner_copy_gate(self):
         for allowed in (False,True):
             rows = [[{'stringValue':sp.body(ARN)}, {'booleanValue':True}, {'stringValue':sp.OWNER}]]
-            results = [rows, [[{'booleanValue':False}]], [[{'longValue':1}]], [[{'booleanValue':allowed}]]]
+            results = [rows, [[{'booleanValue':False}]], [[{'longValue':1}]], [[{'stringValue':sp.OWNER}]], [[{'booleanValue':allowed}]]]
             with patch.object(a.ci.access,'read',side_effect=results), patch('builtins.print'):
                 if allowed:
                     self.assertTrue(a.installed(Mock(),{},ARN))
@@ -174,6 +174,44 @@ class StageTests(unittest.TestCase):
     def test_copy_option_scope(self):
         with self.assertRaises(RuntimeError):
             a.run(Mock(),'start',existing_copy=True)
+
+    def test_mutex_scope(self):
+        sql=sp.body(ARN)
+        self.assertEqual(sql.count('LOCK TABLE'),1)
+        self.assertLess(sql.index(sp.NEW_LOCK),sql.index('SELECT COUNT'))
+        ddl=sp.repair(USER,ARN)
+        self.assertEqual(ddl[:2],sp.mutex_ddl())
+        self.assertIn('CREATE OR REPLACE PROCEDURE',ddl[2])
+        self.assertIn('SECURITY DEFINER',ddl[2])
+        self.assertEqual([s for s in ddl if s.startswith('GRANT')],[sp.install(USER,ARN)[-1]])
+        self.assertNotIn('LOCK TABLE stg.',sql)
+
+    def test_migration_guard(self):
+        old=sp.body(ARN).replace(sp.NEW_LOCK,sp.OLD_LOCK)
+        for body,review in [(old,True),(old,False),(old+' changed',True)]:
+            data=[[[{'stringValue':body},{'booleanValue':True},{'stringValue':sp.OWNER}]],
+                  [[{'booleanValue':False}]],[[{'longValue':1}]],[],[[{'booleanValue':True}]]]
+            with patch.object(a.ci.access,'read',side_effect=data), patch('builtins.print'):
+                if review and body==old:
+                    self.assertEqual(a.installed(Mock(),{},ARN,review=True),'LEGACY')
+                else:
+                    with self.assertRaises(RuntimeError):
+                        a.installed(Mock(),{},ARN,review=review)
+
+    def test_replay_token(self):
+        self.assertEqual(b.NAME,'stage-replay-b004-v2')
+        self.assertIn('stage-v2-{}',self.states['SubmitStage']['Parameters']['ClientToken.$'])
+        self.assertNotIn('stage-v2-{}',json.dumps(b.prior_stage()))
+
+    def test_repair_preview(self):
+        api=Mock()
+        with patch.object(a,'prepare',return_value=(api,{},ARN,USER,False,{})), \
+             patch.object(a,'installed',return_value='LEGACY'),patch('builtins.print'), \
+             patch.object(a.ci.access,'read',return_value=[[{'longValue':0}]]):
+            a.run(Mock(),'preview')
+            with self.assertRaises(RuntimeError):
+                a.run(Mock(),'install')
+            api.batch_execute_statement.assert_not_called()
 
     def test_wrong_role(self):
         with self.assertRaises(RuntimeError):
@@ -194,7 +232,7 @@ class StageTests(unittest.TestCase):
             sess.client.return_value.start_execution.assert_not_called()
 
     def test_no_repair(self):
-        with patch.object(a.ci.access,'read',side_effect=[[],[[{'booleanValue':False}]],[[{'longValue':0}]]]):
+        with patch.object(a.ci.access,'read',side_effect=[[],[[{'booleanValue':False}]],[[{'longValue':0}]],[]]):
             with self.assertRaises(RuntimeError):
                 a.installed(Mock(),{},ARN)
 

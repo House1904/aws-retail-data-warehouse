@@ -41,7 +41,18 @@ a receipt table and one SECURITY DEFINER procedure. Its owner can read audit,
 read and insert staging rows and receipts, and use the stack COPY role for COPY.
 The workflow user receives EXECUTE only on the new procedure. PUBLIC defaults
 and cluster-wide privileges are left alone. Stop on any conflict or partial setup.
-Check the statement ID before retrying a timeout. The script never replaces objects.
+Check the statement ID before retrying a timeout. The install action never replaces objects.
+
+## Upgrade from the original lock implementation
+
+Keep dispatch paused and stop all other writers. Only callers using this same
+mutex coordinate with each other. Direct staging scripts bypass it.
+Run python3 -m infrastructure.auto_stage preview. For LOCK_UPDATE_REQUIRED,
+review the SQL and run python3 -m infrastructure.auto_stage repair-lock.
+This upgrades the exact known procedure and creates a dedicated empty lock
+table owned by the procedure owner. No staging table ownership changes.
+Preview again for VERIFIED. Deploy the updated template before starting v2.
+The execution name and Data API token prefix both change for this retry.
 
 ## Deployment
 
@@ -58,13 +69,13 @@ Run python3 -m infrastructure.auto_stage start once. Poll python3 -m infrastruct
 until STAGE_REPLAY_OK. Run python3 -m infrastructure.auto_stage verify and expect
 AUTO_STAGE_VERIFY_OK. This path reuses the earlier validation and reports. It reads
 existing manifests and checks committed staging counts, without Glue, COPY or
-new receipts. If it fails inspect execution stage-replay-b004-v1 and Redshift
+new receipts. If it fails inspect execution stage-replay-b004-v2 and Redshift
 statement history. Restrict starts and edits to trusted operators.
 
 ## Scope
 
 Normal validation and Glue processing now lead to staging only for validated
-B001 through B004. Quarantine bypasses staging. The procedure locks staging tables,
+B001 through B004. Quarantine bypasses staging. The procedure locks a dedicated mutex table,
 checks contiguous audit history, rejects partial counts and performs COPY and
 receipt insertion atomically for the next empty batch. Existing committed rows are
 checked by counts and audit hash. An uncommitted retry needs matching receipt and

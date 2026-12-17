@@ -7,7 +7,7 @@ from redshift.reconcile_b001 import APPROVED
 COUNTS = dict(B001=warehouse_b001.SRC, B002=etl_b002.COUNTS,
               B003=etl_b003.COUNTS, B004=etl_b004.COUNTS)
 EXPECTED = {b: [APPROVED[b], values] for b, values in COUNTS.items()}
-NAME = 'stage-replay-b004-v1'
+NAME = 'stage-replay-b004-v2'
 PATH = base.ROOT/'infrastructure/workflow_staging.json'
 
 
@@ -46,6 +46,12 @@ def generate():
     states.update(fragment)
     props['DefinitionString'] = json.dumps(flow, separators=(',',':'))
     return doc
+
+
+def prior_stage():
+    # Accept only the exact template deployed before the lock migration.
+    return json.loads(json.dumps(generate()).replace(NAME, 'stage-replay-b004-v1')
+                      .replace('stage-v2-{}', 'stage-{}'))
 
 
 if __name__ == '__main__':

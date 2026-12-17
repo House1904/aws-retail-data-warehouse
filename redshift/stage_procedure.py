@@ -9,6 +9,16 @@ SIGNATURE = 'ws_etl.sp_stage_v1(varchar,varchar,varchar,varchar,varchar)'
 TABLES = sorted(COUNTS['B001'])
 
 
+LOCK_TABLE = 'ws_etl.stage_mutex_v1'
+OLD_LOCK = 'LOCK TABLE '+', '.join('stg.'+t for t in TABLES)+';'
+NEW_LOCK = 'LOCK TABLE '+LOCK_TABLE+';'
+
+
+def mutex_ddl():
+    return [f'CREATE TABLE {LOCK_TABLE} (guard_id INTEGER) DISTSTYLE EVEN',
+            f'ALTER TABLE {LOCK_TABLE} OWNER TO {OWNER}']
+
+
 def body(arn):
     require(re.fullmatch(f'arn:aws:iam::{ACCOUNT}:role/ws-retail-redshift-CopyRole-[a-zA-Z0-9]+',arn),'Unexpected role')
     lines = ['DECLARE', '    seq_no INTEGER;', '    commits INTEGER;', '    n BIGINT; before_rows BIGINT;',
@@ -22,7 +32,7 @@ def body(arn):
     for i,(b,(sha,counts)) in enumerate(EXPECTED.items(),1):
         lines.append(f"    {'IF' if i==1 else 'ELSIF'} p_batch='{b}' AND p_sha='{sha}' AND LENGTH(p_hashes)={64*len(counts)} THEN seq_no := {i};")
     lines += ["    ELSE RAISE EXCEPTION 'Unknown batch or manifest'; END IF;",
-              '    LOCK TABLE '+', '.join('stg.'+t for t in TABLES)+';',
+              '    '+NEW_LOCK,
               '    SELECT COUNT(*) INTO commits FROM audit.batch_commit;',
               "    IF commits > 4 OR seq_no > commits+1 THEN RAISE EXCEPTION 'Invalid order'; END IF;"]
     for i,(b,(sha,counts)) in enumerate(EXPECTED.items(),1):
@@ -86,7 +96,7 @@ def install(user, arn, *, existing_copy=False):
             f'GRANT SELECT, INSERT ON TABLE ws_etl.stage_receipt_v1 TO {OWNER}',
             f'GRANT SELECT ON TABLE audit.batch_commit TO {OWNER}',
             f'GRANT SELECT, INSERT ON TABLE {tables} TO {OWNER}',
-            *grants, guard,
+            *grants, guard, *mutex_ddl(),
             f"""CREATE PROCEDURE ws_etl.sp_stage_v1(p_batch varchar, p_run varchar, p_sha varchar, p_hashes varchar, p_intent varchar)
 AS $$
 {body(arn)}
@@ -94,3 +104,9 @@ $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog""",
             f'REVOKE EXECUTE ON PROCEDURE {SIGNATURE} FROM PUBLIC',
             f'ALTER PROCEDURE {SIGNATURE} OWNER TO {OWNER}',
             f'GRANT EXECUTE ON PROCEDURE {SIGNATURE} TO "{user}"']
+
+
+def repair(user, arn):
+    ddl = install(user, arn, existing_copy=True)
+    return mutex_ddl() + [ddl[-4].replace('CREATE PROCEDURE', 'CREATE OR REPLACE PROCEDURE', 1),
+                          ddl[-3], ddl[-1]]

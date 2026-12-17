@@ -8,7 +8,7 @@
     "Type":"Task","Resource":"arn:aws:states:::aws-sdk:redshiftdata:executeStatement",
     "Parameters":{
       "Database":"retail","WorkgroupName":"ws-retail-wg","StatementName":"ws-stage-v1",
-      "ClientToken.$":"States.Format('stage-{}', $.stagePlan.run)",
+      "ClientToken.$":"States.Format('stage-v2-{}', $.stagePlan.run)",
       "Sql":"CALL ws_etl.sp_stage_v1(:batch, :run_id, :sha, :hashes, :intent)",
       "Parameters":[
         {"Name":"batch","Value.$":"$.stagePlan.batch"},

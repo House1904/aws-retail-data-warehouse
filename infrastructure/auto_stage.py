@@ -12,20 +12,30 @@ FROM pg_proc_info f JOIN pg_namespace n ON f.pronamespace=n.oid JOIN pg_user u O
 WHERE n.nspname='ws_etl' AND f.proname='sp_stage_v1' AND f.prokind='p'"""
 
 
-def installed(api, conn, arn):
+def installed(api, conn, arn, *, review=False):
     rows = ci.access.read(api,conn,LOOKUP)
     owners = ci.access.read(api,conn,f"SELECT usesuper FROM pg_user WHERE usename='{sp.OWNER}'")
     receipts = ci.access.read(api,conn,"""SELECT COUNT(*) FROM information_schema.tables
 WHERE table_schema='ws_etl' AND table_name='stage_receipt_v1' AND table_type='BASE TABLE'""")[0][0]['longValue']
-    if not rows and not owners and not receipts:
+    mutex = ci.access.read(api,conn,
+        """SELECT CAST(u.usename AS VARCHAR(128)) FROM pg_class c
+        JOIN pg_namespace n ON c.relnamespace=n.oid JOIN pg_user u ON u.usesysid=c.relowner
+        WHERE n.nspname='ws_etl' AND c.relname='stage_mutex_v1' AND c.relkind='r'""")
+    if not rows and not owners and not receipts and not mutex:
         return False
     require(receipts==len(owners)==len(rows)==1 and not ci.access.p.flag(owners[0][0])
-            and rows[0][0]['stringValue'].strip()==sp.body(arn)
             and ci.access.p.flag(rows[0][1]) and rows[0][2]['stringValue']==sp.OWNER,
             'Owner or procedure conflict. No automatic replacement.')
+    actual = rows[0][0]['stringValue'].strip()
+    expected = sp.body(arn)
+    legacy = not mutex and actual == expected.replace(sp.NEW_LOCK, sp.OLD_LOCK)
+    ready = (len(mutex)==1 and mutex[0][0]['stringValue']==sp.OWNER and actual==expected)
+    require(ready or (review and legacy), 'Unexpected procedure or lock table. Review before migration.')
     result = ci.access.read(api,conn,'SELECT '+sp.copy_check(arn))
     require(len(result)==1 and ci.access.p.flag(result[0][0]), 'Stage owner lacks COPY role access')
     print('STAGE_OWNER_COPY_OK')
+    if legacy:
+        return 'LEGACY'
     return True
 
 
@@ -62,7 +72,7 @@ def prepare(session, sf):
         current = json.loads(current)
     proposed = build.generate()
     require(proposed==json.loads(build.PATH.read_text(encoding='utf-8')), 'Rebuild staging template')
-    require(current in (build.base.generate(),proposed),'Unexpected stack template')
+    require(current in (build.base.generate(),build.prior_stage(),proposed),'Unexpected stack template')
     live = json.loads(sf.describe_state_machine(stateMachineArn=call.w.ARN)['definition'])
     require(live==json.loads(call.w.resolved(current,live)),'Live definition changed')
     check = sf.validate_state_machine_definition(definition=call.w.resolved(proposed,live),type='STANDARD')
@@ -78,14 +88,36 @@ def prepare(session, sf):
 
 def run(session, action, *, existing_copy=False):
     require(not existing_copy or action in ('preview','install'), 'COPY option only for preview/install')
-    require(action in ('preview','install','start','status','verify'),'Invalid action')
+    require(action in ('preview','install','repair-lock','start','status','verify'),'Invalid action')
     sf = session.client('stepfunctions')
     if action=='status':
         return status(sf)
     if action=='verify':
         require(status(sf),'Wait for replay')
     api,conn,arn,user,deployed,validation = prepare(session,sf)
-    exists = installed(api,conn,arn)
+    exists = installed(api,conn,arn,review=True)
+    if exists == 'LEGACY':
+        require(not deployed and action in ('preview','repair-lock'), 'Use preview then repair-lock')
+        require(ci.access.read(api,conn,'SELECT COUNT(*) FROM ws_etl.stage_receipt_v1')[0][0]['longValue']==0,
+                'Unexpected receipts')
+        ddl = sp.repair(user,arn)
+        print('STAGE_PROCEDURE LOCK_UPDATE_REQUIRED')
+        for sql in ddl:
+            print(sql.splitlines()[0])
+        if action=='preview':
+            print('AUTO_STAGE_PREVIEW_OK')
+            return
+        ci.base.history.verify_storage(api,conn)
+        ci.base.dispatch_preflight.check(session)
+        sid = api.batch_execute_statement(**conn,Sqls=ddl,StatementName='ws-stage-lock-v2')['Id']
+        ci.base.db.wait(api,sid)
+        require(installed(api,conn,arn) is True,'Lock repair incomplete')
+        print('STAGE_LOCK_REPAIR_OK')
+        return
+    if action=='repair-lock':
+        require(exists is True, 'Missing original procedure')
+        print('STAGE_LOCK_ALREADY_VERIFIED')
+        return
     ddl = sp.install(user,arn,existing_copy=existing_copy)
     if existing_copy:
         print('COPY_ACCESS EXISTING_ONLY')
@@ -120,7 +152,7 @@ def run(session, action, *, existing_copy=False):
 
 if __name__ == '__main__':
     parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=['preview','install','start','status','verify'])
+    parser.add_argument('action',choices=['preview','install','repair-lock','start','status','verify'])
     parser.add_argument('--existing-copy',action='store_true',
                         help='Require existing COPY access without changing ASSUMEROLE grants')
     args=parser.parse_args()

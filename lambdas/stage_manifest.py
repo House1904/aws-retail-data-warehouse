@@ -29,7 +29,7 @@ def prepare_stage(event, s3, account, expected):
     validation, run = event['validation'], event['run']
     batch = validation['batch_id']
     check(batch in expected and validation['manifest_sha256'] == expected[batch][0])
-    replay = event['execution'] == 'stage-replay-b004-v1'
+    replay = event['execution'] == 'stage-replay-b004-v2'
     if replay:
         check(batch == 'B004' and run == 'b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40')
     quality = read_report(event, s3, account)
