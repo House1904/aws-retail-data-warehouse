@@ -1,0 +1,120 @@
+"""Review the staging migration separately from updating the main workflow."""
+import argparse
+import json
+from infrastructure import workflow_copy as previous, build_staging as build
+from redshift import stage_procedure as sp, copy_identity as ci
+from redshift.reconcile_b001 import REGION, require
+
+call = previous.call
+EXEC = call.w.ARN.replace(':stateMachine:', ':execution:') + ':' + build.NAME
+LOOKUP = """SELECT CAST(f.prosrc AS VARCHAR(65535)), f.prosecdef, CAST(u.usename AS VARCHAR(128))
+FROM pg_proc_info f JOIN pg_namespace n ON f.pronamespace=n.oid JOIN pg_user u ON u.usesysid=f.proowner
+WHERE n.nspname='ws_etl' AND f.proname='sp_stage_v1' AND f.prokind='p'"""
+
+
+def installed(api, conn, arn):
+    rows = ci.access.read(api,conn,LOOKUP)
+    owners = ci.access.read(api,conn,f"SELECT usesuper FROM pg_user WHERE usename='{sp.OWNER}'")
+    receipts = ci.access.read(api,conn,"""SELECT COUNT(*) FROM information_schema.tables
+WHERE table_schema='ws_etl' AND table_name='stage_receipt_v1' AND table_type='BASE TABLE'""")[0][0]['longValue']
+    if not rows and not owners and not receipts:
+        return False
+    require(receipts==len(owners)==len(rows)==1 and not ci.access.p.flag(owners[0][0])
+            and rows[0][0]['stringValue'].strip()==sp.body(arn)
+            and ci.access.p.flag(rows[0][1]) and rows[0][2]['stringValue']==sp.OWNER,
+            'Owner or procedure conflict. No automatic replacement.')
+    return True
+
+
+def status(sf):
+    result = sf.describe_execution(executionArn=EXEC)
+    print('STAGE_REPLAY_EXECUTION',result['status'])
+    if result['status']=='RUNNING':
+        return False
+    require(result['status']=='SUCCEEDED',str((result.get('error'),result.get('cause'))))
+    out = json.loads(result['output'])
+    s = out['staging']
+    require(out['stagePlan']['intent']=='verify' and s['state']=='STAGE_VERIFIED'
+            and s['batch']=='B004' and s['run']==build.base.COPY_RUN and s['statement_id']
+            and out['stageResult']['Status']=='FINISHED','Unexpected replay output')
+    print(json.dumps(s,indent=2))
+    print('STAGE_REPLAY_OK')
+    return True
+
+
+def prepare(session, sf):
+    require(ci.access.run(session,'preview') is True, 'Probe schema missing')
+    require(previous.status(sf), 'Wait for Phase 10.13')
+    users = ci.access.p.targets(sf)
+    arn = ci.copy_role(session)
+    conn = ci.base.db.connection(session.client('redshift-serverless'))
+    api = session.client('redshift-data')
+    cf = session.client('cloudformation')
+    stack = cf.describe_stacks(StackName=call.w.perms.MAIN)['Stacks'][0]
+    wg = session.client('redshift-serverless').get_workgroup(workgroupName='ws-retail-wg')['workgroup']
+    require(stack['StackStatus']=='UPDATE_COMPLETE' and any(x['ParameterKey']=='WorkgroupArn'
+            and x['ParameterValue']==wg['workgroupArn'] for x in stack['Parameters']), 'Check stack')
+    current = cf.get_template(StackName=call.w.perms.MAIN,TemplateStage='Original')['TemplateBody']
+    if isinstance(current,str):
+        current = json.loads(current)
+    proposed = build.generate()
+    require(proposed==json.loads(build.PATH.read_text(encoding='utf-8')), 'Rebuild staging template')
+    require(current in (build.base.generate(),proposed),'Unexpected stack template')
+    live = json.loads(sf.describe_state_machine(stateMachineArn=call.w.ARN)['definition'])
+    require(live==json.loads(call.w.resolved(current,live)),'Live definition changed')
+    check = sf.validate_state_machine_definition(definition=call.w.resolved(proposed,live),type='STANDARD')
+    require(check['result']=='OK',str(check.get('diagnostics')))
+    report = ci.base.sources(session,build.base.COPY_RUN)
+    previous.check_sql(report,users[call.w.perms.MAIN])
+    prior = sf.describe_execution(executionArn=ci.base.stage.etl.EXEC)
+    validation = json.loads(prior['output'])['validation']
+    require(validation['batch_id']=='B004' and validation['manifest_version']==report['manifest_version'],
+            'B004 identity mismatch')
+    return api,conn,arn,users[call.w.perms.MAIN],current==proposed,validation
+
+
+def run(session, action):
+    require(action in ('preview','install','start','status','verify'),'Invalid action')
+    sf = session.client('stepfunctions')
+    if action=='status':
+        return status(sf)
+    if action=='verify':
+        require(status(sf),'Wait for replay')
+    api,conn,arn,user,deployed,validation = prepare(session,sf)
+    exists = installed(api,conn,arn)
+    ddl = sp.install(user,arn)
+    print('WORKFLOW_TEMPLATE', 'DEPLOYED' if deployed else 'UPDATE_REQUIRED')
+    print('STAGE_PROCEDURE', 'VERIFIED' if exists else 'NEW')
+    if action=='preview':
+        if not exists:
+            for q in ddl:
+                print(q.splitlines()[0])
+        print('AUTO_STAGE_PREVIEW_OK')
+        return
+    ci.base.history.verify_storage(api,conn)
+    if action=='install':
+        if not exists:
+            require(not deployed,'Review out-of-order workflow deployment')
+            sid = api.batch_execute_statement(**conn,Sqls=ddl,StatementName='ws-stage-setup-v1')['Id']
+            ci.base.db.wait(api,sid)
+            require(installed(api,conn,arn),'Missing procedure')
+        print('AUTO_STAGE_INSTALL_OK')
+        return
+    require(exists and deployed, 'Install procedure and deploy reviewed template first')
+    require(ci.access.read(api,conn,'SELECT COUNT(*) FROM ws_etl.stage_receipt_v1')[0][0]['longValue']==0,
+            'Expected empty receipt table during committed replay')
+    ci.base.dispatch_preflight.check(session)
+    if action=='start':
+        payload = dict(stage_replay=build.base.COPY_RUN,prior_validation=validation)
+        result = sf.start_execution(stateMachineArn=call.w.ARN,name=build.NAME,input=json.dumps(payload))
+        print('STAGE_REPLAY_STARTED',result['executionArn'])
+    else:
+        print('AUTO_STAGE_VERIFY_OK')
+
+
+if __name__ == '__main__':
+    parser=argparse.ArgumentParser()
+    parser.add_argument('action',choices=['preview','install','start','status','verify'])
+    args=parser.parse_args()
+    import boto3
+    run(boto3.Session(region_name=REGION),args.action)

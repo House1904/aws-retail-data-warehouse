@@ -1,0 +1,38 @@
+{
+  "PrepareStage": {
+    "Type": "Task", "Resource": "${ReaderArn}", "TimeoutSeconds": 95,
+    "Parameters": {"mode":"stage","execution.$":"$$.Execution.Name","validation.$":"$.validation","run.$":"$.etl.run"},
+    "ResultPath":"$.stagePlan","Next":"SubmitStage"
+  },
+  "SubmitStage": {
+    "Type":"Task","Resource":"arn:aws:states:::aws-sdk:redshiftdata:executeStatement",
+    "Parameters":{
+      "Database":"retail","WorkgroupName":"ws-retail-wg","StatementName":"ws-stage-v1",
+      "ClientToken.$":"States.Format('stage-{}', $.stagePlan.run)",
+      "Sql":"CALL ws_etl.sp_stage_v1(:batch, :run_id, :sha, :hashes, :intent)",
+      "Parameters":[
+        {"Name":"batch","Value.$":"$.stagePlan.batch"},
+        {"Name":"run_id","Value.$":"$.stagePlan.run"},
+        {"Name":"sha","Value.$":"$.stagePlan.sha"},
+        {"Name":"intent","Value.$":"$.stagePlan.intent"},
+        {"Name":"hashes","Value.$":"$.stagePlan.hashes"}
+      ]
+    },
+    "ResultSelector":{"id.$":"$.Id"},"ResultPath":"$.stageQuery","Next":"WaitStage"
+  },
+  "WaitStage":{"Type":"Wait","Seconds":5,"Next":"DescribeStage"},
+  "DescribeStage":{
+    "Type":"Task","Resource":"arn:aws:states:::aws-sdk:redshiftdata:describeStatement",
+    "Parameters":{"Id.$":"$.stageQuery.id"},"ResultPath":"$.stageResult","Next":"CheckStage"
+  },
+  "CheckStage":{
+    "Type":"Choice","Choices":[
+      {"Variable":"$.stageResult.Status","StringEquals":"FINISHED","Next":"StageComplete"},
+      {"Variable":"$.stageResult.Status","StringEquals":"SUBMITTED","Next":"WaitStage"},
+      {"Variable":"$.stageResult.Status","StringEquals":"PICKED","Next":"WaitStage"},
+      {"Variable":"$.stageResult.Status","StringEquals":"STARTED","Next":"WaitStage"}
+    ],"Default":"StageFailed"
+  },
+  "StageComplete":{"Type":"Pass","Parameters":{"state":"STAGE_VERIFIED","batch.$":"$.stagePlan.batch","statement_id.$":"$.stageQuery.id","run.$":"$.stagePlan.run"},"ResultPath":"$.staging","Next":"ETLPassed"},
+  "StageFailed":{"Type":"Fail","Error":"StageFailed"}
+}
