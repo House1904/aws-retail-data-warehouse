@@ -21,8 +21,10 @@ def validated_bytes(s3, key, limit):
 
 
 class Increment:
+    supported = ('B002','B003','B004')
+
     def __init__(self, batch, counts):
-        require(batch in ('B002','B003','B004'), 'Unsupported batch')
+        require(batch in self.supported, 'Unsupported batch')
         self.batch = batch
         self.counts = counts
         self.sha = r.APPROVED[batch]
