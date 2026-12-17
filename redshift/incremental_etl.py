@@ -1,4 +1,4 @@
-"""Manual B002/B003 workflow helpers for the fixed workshop data."""
+"""Manual B002, B003 and B004 workflow helpers for the fixed workshop data."""
 import hashlib
 import json
 from uuid import UUID
@@ -22,7 +22,7 @@ def validated_bytes(s3, key, limit):
 
 class Increment:
     def __init__(self, batch, counts):
-        require(batch in ('B002','B003'), 'Unsupported batch')
+        require(batch in ('B002','B003','B004'), 'Unsupported batch')
         self.batch = batch
         self.counts = counts
         self.sha = r.APPROVED[batch]
