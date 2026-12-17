@@ -32,14 +32,26 @@ def generate():
     add('Logs', 'Logs::LogGroup', LogGroupName='/aws/lambda/'+name, RetentionInDays=7)
     probe = grant(['dynamodb:PutItem', 'dynamodb:DeleteItem'], arn('Control'))
     probe['Condition'] = {'ForAllValues:StringEquals': {'dynamodb:LeadingKeys': ['PROBE#LOCK']}}
-    role('DispatcherRole', 'lambda.amazonaws.com', [
-        probe, grant(['logs:CreateLogStream', 'logs:PutLogEvents'], arn('Logs'))])
     reference = json.loads((ROOT/'tests/batch-reference.json').read_text())
     approved = {x['batch']: x['manifest_sha256'] for x in reference['batches']}
-    code = 'APPROVED = ' + repr(approved) + '\n' + (ROOT/'lambdas/dispatcher.py').read_text(encoding='utf8')
+    read = grant(['dynamodb:GetItem'], arn('Control'))
+    read['Condition'] = {'ForAllValues:StringEquals': {'dynamodb:LeadingKeys': ['STATE#PIPELINE','LOCK#PIPELINE']}}
+    manifests = [{'Fn::Sub': 'arn:${AWS::Partition}:s3:::ws-retail-raw-${AWS::AccountId}/'+b+'/manifest.json'}
+                 for b in sorted(approved)]
+    role('DispatcherRole', 'lambda.amazonaws.com', [
+        probe, read, grant(['s3:GetObject'], manifests),
+        grant(['logs:CreateLogStream', 'logs:PutLogEvents'], arn('Logs'))])
+    # Inline Lambda has one index.py. Embed the same pure decisions used by preflight.
+    state = (ROOT/'lambdas/batch_state.py').read_text(encoding='utf8')
+    gate = (ROOT/'lambdas/dispatch_gate.py').read_text(encoding='utf8')
+    dispatcher = (ROOT/'lambdas/dispatcher.py').read_text(encoding='utf8')
+    code = '\n'.join(['APPROVED = '+repr(approved), state.split('def conditional_failure(')[0],
+                       gate.replace('from .batch_state import decide',''), dispatcher])
+    compile(code, 'index.py', 'exec')
     add('Dispatcher', 'Lambda::Function', FunctionName=name, Runtime='python3.13',
         Handler='index.handler', Timeout=30, MemorySize=256, Role=arn('DispatcherRole'),
-        Code={'ZipFile': code}, Environment={'Variables': {'TABLE': {'Ref': 'Control'}, 'MODE': 'PAUSED'}})
+        Code={'ZipFile': code}, Environment={'Variables': {'TABLE': {'Ref': 'Control'}, 'MODE': 'PAUSED',
+            'RAW_BUCKET': {'Fn::Sub': 'ws-retail-raw-${AWS::AccountId}'}}})
     role('ScheduleRole', 'scheduler.amazonaws.com', [grant('lambda:InvokeFunction', arn('Dispatcher'))],
          Condition={'StringEquals': {'aws:SourceAccount': {'Ref': 'AWS::AccountId'}},
                     'ArnEquals': {'aws:SourceArn': {'Fn::Sub':

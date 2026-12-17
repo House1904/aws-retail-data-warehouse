@@ -3,7 +3,11 @@ import json
 import os
 import time
 
+if __package__:
+    from .dispatch_gate import classify
+
 SLOT = 'LOCK#PIPELINE'
+LEDGER = 'STATE#PIPELINE'
 
 
 def reserve(table, key, owner, now):
@@ -55,7 +59,44 @@ def parse(body, account, bucket):
                 expected_sha256=APPROVED[batch], sequence_no=int(batch[1:]))
 
 
-def dispatch(table, sqs, sf, env, owner, now):
+def read_state(table, key):
+    return table.get_item(Key={'pk': key}, ConsistentRead=True).get('Item')
+
+
+def ledger(table):
+    row = read_state(table, LEDGER)
+    if not row or row.get('pk') != LEDGER or row.get('rev', 0) < 1:
+        raise ValueError('Missing or invalid pipeline state')
+    return row
+
+
+def decision(row, s3, bucket, batch, version=None):
+    request = dict(Bucket=bucket, Key=batch+'/manifest.json')
+    if version is not None:
+        request['VersionId'] = version
+    obj = s3.get_object(**request)
+    with obj['Body'] as body:
+        data = body.read(32769)
+    if len(data) != obj['ContentLength'] or len(data) > 32768:
+        raise ValueError('Invalid manifest size')
+    actual = obj.get('VersionId')
+    if version is not None and version != actual:
+        raise ValueError('Unexpected S3 version')
+    return classify(row, APPROVED, batch, actual, data)
+
+
+def audit(table, s3, bucket):
+    if read_state(table, SLOT) is not None:
+        return {'state': 'BUSY'}
+    row = ledger(table)
+    routes = {b: decision(row, s3, bucket, b) for b in sorted(APPROVED)}
+    if ledger(table) != row or read_state(table, SLOT) is not None:
+        raise RuntimeError('Control state changed during audit')
+    return dict(state='AUDIT_COMPLETE', revision=int(row['rev']), committed=int(row['committed']),
+                decisions=routes, ready=sum(v == 'READY' for v in routes.values()))
+
+
+def dispatch(table, sqs, sf, env, owner, now, s3):
     if not reserve(table, SLOT, owner, now):
         return {'state': 'BUSY'}
     queue = env['QUEUE_URL']
@@ -67,6 +108,12 @@ def dispatch(table, sqs, sf, env, owner, now):
             return {'state': 'EMPTY'}
         msg = messages[0]
         data = parse(msg['Body'], env['ACCOUNT'], env['RAW_BUCKET'])
+        row = ledger(table)
+        route = decision(row, s3, data['bucket'], data['batch_id'], data['version_id'])
+        if route != 'READY':
+            return {'state': route, 'batch_id': data['batch_id']}
+        if ledger(table) != row:
+            raise RuntimeError('Control state changed before handoff')
         name = 'ws-' + data['batch_id'] + '-' + data['expected_sha256']
         data.update(owner=owner, execution_name=name)
         payload = json.dumps(data, sort_keys=True, separators=(',', ':'))
@@ -82,7 +129,7 @@ def dispatch(table, sqs, sf, env, owner, now):
                                        input=payload)['executionArn']
         if not execution:
             raise RuntimeError('unconfirmed handoff')
-        sqs.delete_message(QueueUrl=queue, ReceiptHandle=msg['ReceiptHandle'])
+        # A start alone cannot confirm a durable warehouse outcome. Leave the event pending.
         return {'state': 'STARTED', 'execution': execution}
     finally:
         if held:
@@ -95,9 +142,11 @@ def handler(event, context):
     owner = context.aws_request_id
     now = int(time.time())
     table = boto3.resource('dynamodb').Table(env['TABLE'])
+    if event == {'action': 'audit'} and env.get('MODE') == 'PAUSED':
+        return audit(table, boto3.client('s3'), env['RAW_BUCKET'])
     if event == {'action': 'probe'}:
         return probe(table, owner, now)
     if (event != {'action': 'tick'} or env.get('MODE') != 'LIVE'
             or not env.get('WORKFLOW_ARN')):
         return {'state': 'PAUSED'}
-    return dispatch(table, boto3.client('sqs'), boto3.client('stepfunctions'), env, owner, now)
+    return dispatch(table, boto3.client('sqs'), boto3.client('stepfunctions'), env, owner, now, boto3.client('s3'))

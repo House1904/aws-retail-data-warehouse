@@ -30,7 +30,7 @@ class DispatcherTests(unittest.TestCase):
     def tick(self):
         self.queue.receive_message.return_value = {'Messages': [
             {'Body': json.dumps(self.event), 'ReceiptHandle': 'receipt'}]}
-        return NS['dispatch'](self.table, self.queue, self.sf, self.env, 'owner', 200)
+        return NS['dispatch'](self.table, self.queue, self.sf, self.env, 'owner', 200, Mock())
 
     def test_paused_template(self):
         self.assertEqual(DOC, generate())
@@ -60,6 +60,7 @@ class DispatcherTests(unittest.TestCase):
         self.queue.delete_message.assert_not_called()
         self.table.delete_item.assert_called_once()
 
+    @patch.dict(NS, ledger=lambda t: {}, decision=lambda *a: 'READY')
     def test_unconfirmed_no_ack(self):
         self.sf.start_execution.side_effect = TimeoutError()
         with self.assertRaises(TimeoutError):
@@ -67,11 +68,12 @@ class DispatcherTests(unittest.TestCase):
         self.queue.delete_message.assert_not_called()
         self.table.delete_item.assert_not_called()
 
+    @patch.dict(NS, ledger=lambda t: {}, decision=lambda *a: 'READY')
     def test_handoff(self):
         self.sf.start_execution.return_value = {'executionArn':'execution'}
         self.assertEqual(self.tick()['state'], 'STARTED')
         args = self.sf.start_execution.call_args.kwargs
         self.assertEqual(json.loads(args['input'])['version_id'], 'v1')
         self.assertEqual(args['name'], 'ws-B001-' + NS['APPROVED']['B001'])
-        self.queue.delete_message.assert_called_once_with(QueueUrl='queue', ReceiptHandle='receipt')
+        self.queue.delete_message.assert_not_called()
         self.table.delete_item.assert_not_called()
