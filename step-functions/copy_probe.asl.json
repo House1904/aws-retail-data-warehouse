@@ -1,0 +1,95 @@
+{
+  "StartAt": "PrepareCopyProbe",
+  "States": {
+    "PrepareCopyProbe": {
+      "Type": "Pass",
+      "Parameters": {
+        "token.$": "States.UUID()"
+      },
+      "Next": "SubmitCopyProbe"
+    },
+    "SubmitCopyProbe": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:redshiftdata:batchExecuteStatement",
+      "Parameters": {
+        "WorkgroupName": "ws-retail-wg",
+        "Database": "retail",
+        "StatementName": "ws-b004-temp-copy-v1",
+        "ClientToken.$": "$.token",
+        "Sqls": [
+          "CALL ws_etl.sp_access_probe()",
+          "CREATE TEMP TABLE ws_identity_guard (ok INTEGER NOT NULL)",
+          "CREATE TEMP TABLE ws_identity_customer (\n    customer_id INTEGER NOT NULL,\n    full_name VARCHAR(256) NOT NULL,\n    age INTEGER NOT NULL,\n    gender VARCHAR(256) NOT NULL,\n    location VARCHAR(256) NOT NULL,\n    customer_membership VARCHAR(256) NOT NULL,\n    batch_id VARCHAR(64) NOT NULL\n) DISTSTYLE EVEN",
+          "COPY ws_identity_customer FROM 's3://ws-retail-validated-472158500761/tables/_copy/B004/b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40/customer-0549c2cae0357db9a3069a4658cad51da38947f087c2bab06ceb4c842952fee9.json' IAM_ROLE default FORMAT AS PARQUET MANIFEST",
+          "INSERT INTO ws_identity_guard\nSELECT CASE WHEN COUNT(*)=1 AND COUNT(CASE WHEN batch_id='B004' AND customer_id=1 AND SHA2(full_name,256)='3fdd1b42ccfc1d443be887aa6beac6a705931055048e2daf1cd85e334d380785' AND age=55 AND gender='Female' AND location='Halifax' AND customer_membership='Platinum'\n THEN 1 END)=1 THEN 1 ELSE NULL END FROM ws_identity_customer",
+          "CREATE TEMP TABLE ws_identity_employee (\n    employee_id INTEGER NOT NULL,\n    employee_name VARCHAR(256) NOT NULL,\n    age INTEGER NOT NULL,\n    gender VARCHAR(256) NOT NULL,\n    schedule_id INTEGER NOT NULL,\n    store_id INTEGER NOT NULL,\n    batch_id VARCHAR(64) NOT NULL\n) DISTSTYLE EVEN",
+          "COPY ws_identity_employee FROM 's3://ws-retail-validated-472158500761/tables/_copy/B004/b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40/employee-ac8337f41727ab35829976a657d9965537cb553dfea28fb09fed188479662255.json' IAM_ROLE default FORMAT AS PARQUET MANIFEST",
+          "INSERT INTO ws_identity_guard\nSELECT CASE WHEN COUNT(*)=1 AND COUNT(CASE WHEN batch_id='B004' AND employee_id=1 AND SHA2(employee_name,256)='07f4e0cf8b018dd542478028804cada223b662ddab0285cb6de1680820de977a' AND age=32 AND gender='Female' AND schedule_id=1 AND store_id=1\n THEN 1 END)=1 THEN 1 ELSE NULL END FROM ws_identity_employee",
+          "CREATE TEMP TABLE ws_identity_product (\n    product_id INTEGER NOT NULL,\n    product_name VARCHAR(256) NOT NULL,\n    price DECIMAL(12,2) NOT NULL,\n    main_ingredient VARCHAR(256) NOT NULL,\n    batch_id VARCHAR(64) NOT NULL\n) DISTSTYLE EVEN",
+          "COPY ws_identity_product FROM 's3://ws-retail-validated-472158500761/tables/_copy/B004/b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40/product-a1fffaf771114b3a4245e68d43b0c45221ca8ebc6ce651022a5f18055623545b.json' IAM_ROLE default FORMAT AS PARQUET MANIFEST",
+          "INSERT INTO ws_identity_guard\nSELECT CASE WHEN COUNT(*)=1 AND COUNT(CASE WHEN batch_id='B004' AND product_id=1 AND product_name='Mood Enhancer with Magnesium' AND price=20.44 AND main_ingredient='Magnesium'\n THEN 1 END)=1 THEN 1 ELSE NULL END FROM ws_identity_product"
+        ]
+      },
+      "ResultSelector": {
+        "id.$": "$.Id"
+      },
+      "ResultPath": "$.query",
+      "Next": "WaitForCopyProbe"
+    },
+    "WaitForCopyProbe": {
+      "Type": "Wait",
+      "Seconds": 5,
+      "Next": "DescribeCopyProbe"
+    },
+    "DescribeCopyProbe": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:redshiftdata:describeStatement",
+      "Parameters": {
+        "Id.$": "$.query.id"
+      },
+      "ResultPath": "$.statement",
+      "Next": "CheckCopyProbe"
+    },
+    "CheckCopyProbe": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.statement.Status",
+          "StringEquals": "FINISHED",
+          "Next": "CopyProbeComplete"
+        },
+        {
+          "Variable": "$.statement.Status",
+          "StringEquals": "SUBMITTED",
+          "Next": "WaitForCopyProbe"
+        },
+        {
+          "Variable": "$.statement.Status",
+          "StringEquals": "PICKED",
+          "Next": "WaitForCopyProbe"
+        },
+        {
+          "Variable": "$.statement.Status",
+          "StringEquals": "STARTED",
+          "Next": "WaitForCopyProbe"
+        }
+      ],
+      "Default": "CopyProbeFailed"
+    },
+    "CopyProbeComplete": {
+      "Type": "Pass",
+      "Parameters": {
+        "state": "TEMP_COPY_MATCH",
+        "statement_id.$": "$.query.id",
+        "status.$": "$.statement.Status",
+        "database.$": "$.statement.Database",
+        "run": "b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40"
+      },
+      "End": true
+    },
+    "CopyProbeFailed": {
+      "Type": "Fail",
+      "Error": "TemporaryCopyFailed"
+    }
+  }
+}

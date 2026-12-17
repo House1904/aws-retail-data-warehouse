@@ -15,7 +15,11 @@ PROBE = 'workflow-identity-v1'
 CALL_NAME = 'workflow-call-v1'
 
 
-def definition(include_call=True):
+COPY_NAME = 'workflow-temp-copy-v1'
+COPY_RUN = 'b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40'
+
+
+def definition(include_call=True, include_copy=True):
     flow = json.loads(read('step-functions/validate.asl.json'))
     probe = json.loads(read('step-functions/redshift_check.asl.json'))
     states = flow['States']
@@ -43,6 +47,19 @@ def definition(include_call=True):
                 {'Variable': '$.procedure_probe', 'BooleanEquals': True},
                 {'Variable': '$.batch_id', 'IsPresent': False}
             ], 'Next': call['StartAt']
+        })
+    if include_call and include_copy:
+        fragment = json.loads(read('step-functions/copy_probe.asl.json'))
+        if set(states).intersection(fragment['States']):
+            raise ValueError('Duplicate COPY state')
+        states.update(fragment['States'])
+        states['RouteIdentity']['Choices'].append({
+            'And': [
+                {'Variable': '$$.Execution.Name', 'StringEquals': COPY_NAME},
+                {'Variable': '$.copy_probe', 'IsPresent': True},
+                {'Variable': '$.copy_probe', 'StringEquals': COPY_RUN},
+                {'Variable': '$.batch_id', 'IsPresent': False}
+            ], 'Next': fragment['StartAt']
         })
     return json.dumps(flow, separators=(',', ':'))
 
@@ -103,7 +120,7 @@ def generate():
         'ArnEquals': {'aws:SourceArn': {'Fn::Sub':
             'arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:ws-retail-workflow'}}}
     props['Policies'][0]['PolicyDocument']['Statement'].extend([
-        allow(['redshift-data:ExecuteStatement', 'redshift-serverless:GetCredentials'],
+        allow(['redshift-data:BatchExecuteStatement', 'redshift-data:ExecuteStatement', 'redshift-serverless:GetCredentials'],
               {'Ref': 'WorkgroupArn'}),
         dict(allow(['redshift-data:DescribeStatement', 'redshift-data:GetStatementResult'], '*'),
              Condition={'StringEquals': {'aws:RequestedRegion': {'Ref': 'AWS::Region'}}})])

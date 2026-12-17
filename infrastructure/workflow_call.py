@@ -28,7 +28,7 @@ def status(sf):
     print('WORKFLOW_CALL_OK')
 
 
-def prepare(session, sf):
+def prepare(session, sf, *, copy_probe=False):
     require(access.run(session, 'preview') is True, 'Complete procedure_access first')
     cf = session.client('cloudformation')
     stack = cf.describe_stacks(StackName=w.perms.MAIN)['Stacks'][0]
@@ -43,7 +43,12 @@ def prepare(session, sf):
     template = build.generate()
     require(template == json.loads(build.read('infrastructure/workflow.json')), 'Rebuild workflow')
     previous = copy.deepcopy(template)
-    previous['Resources']['Workflow']['Properties']['DefinitionString'] = build.definition(False)
+    if copy_probe:
+        previous['Resources']['Workflow']['Properties']['DefinitionString'] = build.definition(include_copy=False)
+        role = previous['Resources']['WorkflowRole']['Properties']
+        role['Policies'][0]['PolicyDocument']['Statement'][-2]['Action'].remove('redshift-data:BatchExecuteStatement')
+    else:
+        previous['Resources']['Workflow']['Properties']['DefinitionString'] = build.definition(False)
     require(old in (previous, template), 'Unexpected stack template')
     live = json.loads(sf.describe_state_machine(stateMachineArn=w.ARN)['definition'])
     require(json.loads(w.resolved(old, live)) == live, 'Unexpected live workflow')
@@ -51,6 +56,8 @@ def prepare(session, sf):
     check = sf.validate_state_machine_definition(definition=target, type='STANDARD')
     require(check['result'] == 'OK', str(check.get('diagnostics')))
     deployed = template == old and live == json.loads(target)
+    if copy_probe:
+        return deployed
     print('WORKFLOW_CALL_PREVIEW_OK', 'DEPLOYED' if deployed else 'UPDATE_REQUIRED')
     return deployed
 

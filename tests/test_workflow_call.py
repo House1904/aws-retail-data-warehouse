@@ -18,6 +18,8 @@ class CallTests(unittest.TestCase):
         self.addCleanup(self.log.stop)
 
     def test_original_routes(self):
+        self.flow = json.loads(c.build.definition(include_copy=False))
+        self.states = self.flow['States']
         self.states['RouteIdentity']['Choices'].pop()
         for key in json.loads(c.build.read('step-functions/procedure_probe.asl.json'))['States']:
             del self.states[key]
