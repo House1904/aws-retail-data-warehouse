@@ -151,6 +151,30 @@ class StageTests(unittest.TestCase):
         self.assertNotIn('dw.',sql)
         self.assertLess(len(sql.encode()),60000)
 
+    def test_existing_copy(self):
+        ddl = sp.install(USER,ARN,existing_copy=True)
+        self.assertFalse(any('GRANT ASSUMEROLE' in q or 'REVOKE ASSUMEROLE' in q for q in ddl))
+        self.assertIn(sp.copy_check(ARN),ddl[8])
+        self.assertIn('THEN 1 ELSE 0 END',ddl[8])
+        self.assertTrue(ddl[9].startswith('CREATE PROCEDURE'))
+        self.assertIn('GRANT ASSUMEROLE',sp.install(USER,ARN)[8])
+        self.assertEqual(ddl[8:],sp.install(USER,ARN)[9:])
+
+    def test_owner_copy_gate(self):
+        for allowed in (False,True):
+            rows = [[{'stringValue':sp.body(ARN)}, {'booleanValue':True}, {'stringValue':sp.OWNER}]]
+            results = [rows, [[{'booleanValue':False}]], [[{'longValue':1}]], [[{'booleanValue':allowed}]]]
+            with patch.object(a.ci.access,'read',side_effect=results), patch('builtins.print'):
+                if allowed:
+                    self.assertTrue(a.installed(Mock(),{},ARN))
+                else:
+                    with self.assertRaisesRegex(RuntimeError,'lacks COPY'):
+                        a.installed(Mock(),{},ARN)
+
+    def test_copy_option_scope(self):
+        with self.assertRaises(RuntimeError):
+            a.run(Mock(),'start',existing_copy=True)
+
     def test_wrong_role(self):
         with self.assertRaises(RuntimeError):
             sp.install('wsadmin',ARN)

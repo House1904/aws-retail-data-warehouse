@@ -23,6 +23,9 @@ WHERE table_schema='ws_etl' AND table_name='stage_receipt_v1' AND table_type='BA
             and rows[0][0]['stringValue'].strip()==sp.body(arn)
             and ci.access.p.flag(rows[0][1]) and rows[0][2]['stringValue']==sp.OWNER,
             'Owner or procedure conflict. No automatic replacement.')
+    result = ci.access.read(api,conn,'SELECT '+sp.copy_check(arn))
+    require(len(result)==1 and ci.access.p.flag(result[0][0]), 'Stage owner lacks COPY role access')
+    print('STAGE_OWNER_COPY_OK')
     return True
 
 
@@ -73,7 +76,8 @@ def prepare(session, sf):
     return api,conn,arn,users[call.w.perms.MAIN],current==proposed,validation
 
 
-def run(session, action):
+def run(session, action, *, existing_copy=False):
+    require(not existing_copy or action in ('preview','install'), 'COPY option only for preview/install')
     require(action in ('preview','install','start','status','verify'),'Invalid action')
     sf = session.client('stepfunctions')
     if action=='status':
@@ -82,7 +86,9 @@ def run(session, action):
         require(status(sf),'Wait for replay')
     api,conn,arn,user,deployed,validation = prepare(session,sf)
     exists = installed(api,conn,arn)
-    ddl = sp.install(user,arn)
+    ddl = sp.install(user,arn,existing_copy=existing_copy)
+    if existing_copy:
+        print('COPY_ACCESS EXISTING_ONLY')
     print('WORKFLOW_TEMPLATE', 'DEPLOYED' if deployed else 'UPDATE_REQUIRED')
     print('STAGE_PROCEDURE', 'VERIFIED' if exists else 'NEW')
     if action=='preview':
@@ -115,6 +121,8 @@ def run(session, action):
 if __name__ == '__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('action',choices=['preview','install','start','status','verify'])
+    parser.add_argument('--existing-copy',action='store_true',
+                        help='Require existing COPY access without changing ASSUMEROLE grants')
     args=parser.parse_args()
     import boto3
-    run(boto3.Session(region_name=REGION),args.action)
+    run(boto3.Session(region_name=REGION),args.action,existing_copy=args.existing_copy)

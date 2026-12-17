@@ -68,17 +68,25 @@ def body(arn):
     return '\n'.join(lines+['END;'])
 
 
-def install(user, arn):
+def copy_check(arn):
+    require(re.fullmatch(f'arn:aws:iam::{ACCOUNT}:role/ws-retail-redshift-CopyRole-[a-zA-Z0-9]+',arn),'Unexpected role')
+    return f"has_assumerole_privilege('{OWNER}', '{arn}', 'COPY')"
+
+
+def install(user, arn, *, existing_copy=False):
     require(re.fullmatch('IAMR:ws-retail-workflow-WorkflowRole-[a-zA-Z0-9]+',user), 'Unexpected caller')
     require(re.fullmatch(f'arn:aws:iam::{ACCOUNT}:role/ws-retail-redshift-CopyRole-[a-zA-Z0-9]+',arn),'Unexpected role')
     tables = ', '.join('stg.'+t for t in TABLES)
+    # Abort the same transaction on false or NULL before creating the procedure.
+    guard = f"SELECT 1 / (CASE WHEN {copy_check(arn)} THEN 1 ELSE 0 END) AS copy_access_required"
+    grants = [] if existing_copy else [f"GRANT ASSUMEROLE ON '{arn}' TO {OWNER} FOR COPY"]
     return [f'CREATE USER {OWNER} PASSWORD DISABLE NOCREATEDB NOCREATEUSER',
             *[f'GRANT USAGE ON SCHEMA {schema} TO {OWNER}' for schema in ('stg','audit','ws_etl')],
             'CREATE TABLE ws_etl.stage_receipt_v1 (batch_id varchar(4) NOT NULL, manifest_sha256 varchar(64) NOT NULL, run_id varchar(36) NOT NULL, source_rows bigint NOT NULL) DISTSTYLE EVEN',
             f'GRANT SELECT, INSERT ON TABLE ws_etl.stage_receipt_v1 TO {OWNER}',
             f'GRANT SELECT ON TABLE audit.batch_commit TO {OWNER}',
             f'GRANT SELECT, INSERT ON TABLE {tables} TO {OWNER}',
-            f"GRANT ASSUMEROLE ON '{arn}' TO {OWNER} FOR COPY",
+            *grants, guard,
             f"""CREATE PROCEDURE ws_etl.sp_stage_v1(p_batch varchar, p_run varchar, p_sha varchar, p_hashes varchar, p_intent varchar)
 AS $$
 {body(arn)}
