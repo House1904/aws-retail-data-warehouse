@@ -66,6 +66,7 @@ def audit(session):
     print('HISTORY_AUDIT_OK 4 commits, 260148 rows')
     print('MISSING_VERSIONS', *missing)
     print('MANIFEST_HISTORY_OK READ_ONLY')
+    return row, versions
 
 
 if __name__ == '__main__':
