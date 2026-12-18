@@ -41,11 +41,11 @@ def role(cf, stack, logical):
     return ROLE + item['StackResourceDetail']['PhysicalResourceId']
 
 
-def runtime(cfg, sched, roles):
+def runtime(cfg, sched, roles, env=ENV):
     target = sched['Target']
     require(cfg['State']=='Active' and cfg['LastUpdateStatus']=='Successful'
             and cfg['FunctionArn']==FN and cfg['Role']==roles['DispatcherRole']
-            and cfg['Environment']['Variables']==ENV and cfg['Timeout']==30
+            and cfg['Environment']['Variables']==env and cfg['Timeout']==30
             and cfg['Runtime']=='python3.13' and cfg['Handler']=='index.handler'
             and cfg['MemorySize']==256, 'Dispatcher configuration drift')
     require(sched['State']=='DISABLED' and sched['ScheduleExpression']=='rate(1 minute)'
@@ -55,7 +55,7 @@ def runtime(cfg, sched, roles):
             and target['RetryPolicy']['MaximumRetryAttempts']==0, 'Scheduler configuration drift')
 
 
-def policy(iam, arn):
+def policy(iam, arn, extra=()):
     args = dict(RoleName=arn.split('/')[-1])
     inline = iam.list_role_policies(**args)
     attached = iam.list_attached_role_policies(**args)
@@ -70,10 +70,11 @@ def policy(iam, arn):
                 and stmt['Effect']=='Allow', 'Review dispatcher policy fields')
         cond = stmt.get('Condition', {})
         keys = []
+        enclosing = cond.get('StringEquals', {})
         if cond:
             keys = many(cond['ForAllValues:StringEquals']['dynamodb:LeadingKeys'])
-            require(len(cond)==len(cond['ForAllValues:StringEquals'])==1, 'Review IAM conditions')
-        return many(stmt['Action']), many(stmt['Resource']), keys
+            require(len(cond)==1+int(bool(enclosing)) and len(cond['ForAllValues:StringEquals'])==1, 'Review IAM conditions')
+        return many(stmt['Action']), many(stmt['Resource']), keys, json.dumps(enclosing, sort_keys=True)
     table = [f'arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/{TABLE}']
     expected = [
         (['dynamodb:DeleteItem','dynamodb:PutItem'], table, ['PROBE#LOCK']),
@@ -81,6 +82,7 @@ def policy(iam, arn):
         (['s3:GetObject'], sorted(f'arn:aws:s3:::{pre.RAW}/{b}/manifest.json' for b in pre.EXPECTED), []),
         (['logs:CreateLogStream','logs:PutLogEvents'],
          [f'arn:aws:logs:{REGION}:{ACCOUNT}:log-group:/aws/lambda/{STACK}:*'], [])]
+    expected = [(*entry, '{}') for entry in expected] + list(map(signature, extra))
     require(sorted(map(signature, doc['Statement']))==sorted(expected),
             'DispatcherRoleAccess differs from paused baseline')
 
@@ -102,14 +104,22 @@ def queues(sqs):
 
 def audit(session):
     doc, flow = plan()
+    check(session, doc, flow)
+    print('LIVE_BLOCKED MODE=PAUSED schedule=DISABLED ready=0')
+    print('MISSING_ENV ACCOUNT QUEUE_URL WORKFLOW_ARN')
+    print('MISSING_DISPATCH_GRANTS SQS receive/delete, S3 version read, pipeline writes, SFN start/describe')
+    print('AUTOMATION_READINESS_AUDIT_OK READ_ONLY LIVE_BLOCKED')
+
+
+def check(session, doc, flow, env=ENV, extra=()):
     before = snapshot(session)
     cf = session.client('cloudformation')
     template(cf, STACK, doc)
     template(cf, MAIN, flow)
     roles = {k: role(cf, STACK, k) for k in ('DispatcherRole','ScheduleRole')}
     runtime(session.client('lambda').get_function_configuration(FunctionName=STACK),
-            session.client('scheduler').get_schedule(Name=STACK), roles)
-    policy(session.client('iam'), roles['DispatcherRole'])
+            session.client('scheduler').get_schedule(Name=STACK), roles, env)
+    policy(session.client('iam'), roles['DispatcherRole'], extra)
     print('PAUSED_DISPATCHER_CONFIG_AND_POLICY_OK')
     queues(session.client('sqs'))
     print('QUEUE_CONFIG_OK visibility=300 maxReceiveCount=5')
@@ -121,10 +131,6 @@ def audit(session):
     require(live==json.loads(workflow.stage.call.w.resolved(flow, live)), 'Workflow definition drift')
     print('COMMIT_WORKFLOW_DEFINITION_OK')
     require(snapshot(session)==before, 'Ledger changed during audit')
-    print('LIVE_BLOCKED MODE=PAUSED schedule=DISABLED ready=0')
-    print('MISSING_ENV ACCOUNT QUEUE_URL WORKFLOW_ARN')
-    print('MISSING_DISPATCH_GRANTS SQS receive/delete, S3 version read, pipeline writes, SFN start/describe')
-    print('AUTOMATION_READINESS_AUDIT_OK READ_ONLY LIVE_BLOCKED')
 
 
 if __name__ == '__main__':
