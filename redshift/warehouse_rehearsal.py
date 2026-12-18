@@ -15,12 +15,22 @@ AUDIT = PREFIX+'audit_batch_commit'
 
 def rewrite(sql, batch):
     sql = re.sub(r'\b(stg|audit|dw)\.', PREFIX+r'\1_', sql)
+    # UPDATE dw.dim_x uses dim_x.column in its FROM/WHERE conditions.
+    # Match only the current target, leaving source aliases and literals alone.
+    target = re.match(r'UPDATE ('+re.escape(PREFIX)+r'dw_(dim_\w+)) SET\b', sql)
+    if target:
+        temporary, original = target.groups()
+        pattern = r"'(?:''|[^'])*'|\b"+re.escape(original)+r'(?=\s*\.)'
+        sql = re.sub(pattern, lambda m: temporary if m[0]==original else m[0], sql)
     return re.sub(r'\bws_(\w+)', PREFIX+batch.lower()+r'_\1', sql)
 
 
 def validate(group):
     require(0 < len(group) <= 40 and sum(len(q.encode()) for q in group)<95000, 'Invalid batch size')
     for q in group:
+        identifiers = re.sub(r"'(?:''|[^'])*'", "''", q)
+        require(not re.search(r'\b(?:dim|fact)_\w+\s*\.', identifiers, re.I),
+                'Unmapped warehouse qualifier in rehearsal')
         require(re.match(r'^(CREATE TEMP TABLE|INSERT INTO|UPDATE) #wh15_[a-z0-9_]+\s',q)
                 or q.startswith('SELECT '), 'Non-temporary target')
         require(not re.search(r';|--|/\*|\b(DROP|TRUNCATE|DELETE|ALTER|GRANT|REVOKE|COPY|CALL|EXECUTE|LOCK|COMMIT|ROLLBACK|UNLOAD)\b|\b(dw|audit)\.|DISTSTYLE AUTO',q,re.I),

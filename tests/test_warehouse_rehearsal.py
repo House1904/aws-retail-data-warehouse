@@ -21,6 +21,29 @@ class WarehouseRehearsalTests(unittest.TestCase):
                     self.assertRegex(sql,r'^(CREATE TEMP TABLE|INSERT INTO|UPDATE) #wh15_')
         self.assertIn('UPDATE #wh15_dw_dim_product',str(w.plan()['B004']))
 
+    def test_scd2_update_references(self):
+        queries = w.plan()['B004']
+        for index, name in [(9,'customer'),(12,'product'),(15,'employee')]:
+            q = queries[index-1]
+            target = '#wh15_dw_dim_'+name
+            self.assertTrue(q.startswith('UPDATE '+target+' SET '))
+            self.assertIn(f'{target}.{name}_id=s.{name}_id',q)
+            self.assertIn(target+'.is_current',q)
+            for column in w.first.dim.TYPE2[name].split():
+                self.assertIn(f'{target}.{column}<>s.{column}',q)
+            self.assertNotRegex(q,r'\bdim_\w+\.')
+
+    def test_unmapped_reference_rejected(self):
+        with self.assertRaisesRegex(RuntimeError,'Unmapped'):
+            w.validate(['UPDATE #wh15_dw_dim_customer SET is_current=FALSE WHERE dim_customer.is_current'])
+
+    def test_rewrite_preserves_literals_and_source(self):
+        sql = "UPDATE dw.dim_product SET product_name='dim_product.price' FROM stg.product s WHERE dim_product.price<>s.price"
+        actual = w.rewrite(sql,'B004')
+        w.validate([actual])
+        self.assertIn("product_name='dim_product.price'",actual)
+        self.assertIn("FROM #wh15_stg_product s WHERE #wh15_dw_dim_product.price<>s.price",actual)
+
     def test_block_unsafe(self):
         for q in ['UPDATE stg.customer SET age=0','INSERT INTO audit.batch_commit SELECT 1',
                   'CREATE TABLE #wh15_bad (id int)','SELECT 1; DROP TABLE y',
