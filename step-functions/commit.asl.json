@@ -1,0 +1,38 @@
+{
+  "InvalidCommitIntent":{"Type":"Fail","Error":"InvalidCommitIntent"},
+  "VerifyOnly":{"Type":"Pass","Result":"verify","ResultPath":"$.commitIntent","Next":"SubmitStage"},
+  "CommitAllowed":{"Type":"Pass","Result":"commit","ResultPath":"$.commitIntent","Next":"SubmitStage"},
+  "SubmitCommit":{
+    "Type":"Task","Resource":"arn:aws:states:::aws-sdk:redshiftdata:executeStatement",
+    "Parameters":{
+      "Database":"retail","WorkgroupName":"ws-retail-wg","StatementName":"ws-commit-v1",
+      "ClientToken.$":"States.Format('commit-v1-{}-{}', $.commitIntent, $.stagePlan.run)",
+      "Sql":"CALL ws_etl.sp_commit_v1(:batch, :run_id, :sha, :intent)",
+      "Parameters":[
+        {"Name":"batch","Value.$":"$.stagePlan.batch"},
+        {"Name":"run_id","Value.$":"$.stagePlan.run"},
+        {"Name":"sha","Value.$":"$.stagePlan.sha"},
+        {"Name":"intent","Value.$":"$.commitIntent"}
+      ]
+    },
+    "ResultSelector":{"id.$":"$.Id"},"ResultPath":"$.commitQuery","Next":"WaitCommit"
+  },
+  "WaitCommit":{"Type":"Wait","Seconds":5,"Next":"DescribeCommit"},
+  "DescribeCommit":{
+    "Type":"Task","Resource":"arn:aws:states:::aws-sdk:redshiftdata:describeStatement",
+    "Parameters":{"Id.$":"$.commitQuery.id"},"ResultPath":"$.commitResult","Next":"CheckCommit"
+  },
+  "CheckCommit":{"Type":"Choice","Choices":[
+    {"Variable":"$.commitResult.Status","StringEquals":"FINISHED","Next":"CommitComplete"},
+    {"Variable":"$.commitResult.Status","StringEquals":"SUBMITTED","Next":"WaitCommit"},
+    {"Variable":"$.commitResult.Status","StringEquals":"PICKED","Next":"WaitCommit"},
+    {"Variable":"$.commitResult.Status","StringEquals":"STARTED","Next":"WaitCommit"},
+    {"Variable":"$.commitResult.Error","IsPresent":true,"Next":"CommitSqlError"}
+  ],"Default":"CommitFailed"},
+  "CommitSqlError":{"Type":"Fail","Error":"WarehouseSqlFailed","CausePath":"$.commitResult.Error"},
+  "CommitFailed":{"Type":"Fail","Error":"WarehouseCommitFailed"},
+  "CommitComplete":{"Type":"Pass","Parameters":{
+    "state":"WAREHOUSE_CONFIRMED","intent.$":"$.commitIntent","batch.$":"$.stagePlan.batch",
+    "run.$":"$.stagePlan.run","statement_id.$":"$.commitQuery.id"
+  },"ResultPath":"$.warehouse","Next":"ETLPassed"}
+}

@@ -1,0 +1,393 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "ValidatorLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/ws-retail-validator",
+        "RetentionInDays": 7
+      }
+    },
+    "ValidatorRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ValidatorRoleAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:GetObjectVersion"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B001/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B002/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B003/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B004/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-raw-${AWS::AccountId}/B005/*"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "ValidatorLogs",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Validator": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "ws-retail-validator",
+        "Runtime": "python3.13",
+        "MemorySize": 256,
+        "Timeout": 60,
+        "Handler": "index.handler",
+        "Role": {
+          "Fn::GetAtt": [
+            "ValidatorRole",
+            "Arn"
+          ]
+        },
+        "Environment": {
+          "Variables": {
+            "RAW_BUCKET": {
+              "Fn::Sub": "ws-retail-raw-${AWS::AccountId}"
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "APPROVED = {'B001': '2d6b118becbdac944114be7ae9e54ad248b5df43c87f7c4d2e758adb690bb5a6', 'B002': '8606f944022a0726b0f19394c114cb0ae9b33932f97a623c47075bc8211d6cd8', 'B003': '8883c85eef47520bfca2e064e3fcd86f6ba1d9bccba715f7e85ae60cf010b9af', 'B004': '1fd6fb56ee15fc2e5e18f37fbd8110302ab9409b83c79c13b7d3e639e36aa7e5', 'B005': 'c84a6eb4bd132ea25dc31656c439cc8d78ca6d17cc67a9ef12b6bc09f29db37f'}\nCONTRACT = {'version': '1.0', 'profiles': {'initial': ['sales_detail', 'weather_store', 'product', 'customer', 'event', 'store', 'sales', 'customer_visit', 'employee', 'schedule', 'payment_method'], 'incremental': ['customer_visit', 'sales', 'sales_detail', 'event', 'weather_store'], 'scd': ['customer', 'employee', 'product']}}\n\"\"\"Read-only validator. Builder supplies CONTRACT and APPROVED.\"\"\"\nimport hashlib\nimport json\nimport os\n\n\nclass Invalid(Exception):\n    pass\n\n\ndef require(value, message):\n    if not value:\n        raise Invalid(message)\n\n\ndef fetch(client, bucket, key, limit, version=None):\n    request = dict(Bucket=bucket, Key=key)\n    if version:\n        request['VersionId'] = version\n    obj = client.get_object(**request)\n    stream = obj['Body']\n    try:\n        actual = obj.get('VersionId')\n        require(actual and actual != 'null' and (not version or actual == version), 'VERSION')\n        require(obj['ContentLength'] <= limit, 'SIZE')\n        data = stream.read(limit + 1)\n        require(len(data) == obj['ContentLength'], 'TRUNCATED')\n        return data, actual\n    finally:\n        stream.close()\n\n\ndef validate(event, client, bucket):\n    require(isinstance(event, dict), 'INPUT')\n    batch = event.get('batch_id')\n    require(isinstance(batch, str) and batch in APPROVED, 'BATCH')\n    key = batch + '/manifest.json'\n    require(event.get('bucket') == bucket and event.get('key') == key, 'LOCATION')\n    version = event.get('version_id')\n    require(isinstance(version, str) and version and version != 'null', 'VERSION')\n    digest = APPROVED[batch]\n    require(event.get('expected_sha256') == digest, 'INPUT_HASH')\n    require(event.get('sequence_no') == int(batch[1:]), 'SEQUENCE')\n    blob, _ = fetch(client, bucket, key, 32768, version)\n    require(hashlib.sha256(blob).hexdigest() == digest, 'MANIFEST_HASH')\n    manifest = json.loads(blob)\n    require(manifest['batch_id'] == batch and manifest['sequence_no'] == event['sequence_no'], 'IDENTITY')\n    require(manifest['contract_version'] == CONTRACT['version'], 'CONTRACT')\n    profile = manifest['profile']\n    require(profile in CONTRACT['profiles'], 'PROFILE')\n    files = manifest['files']\n    expected = sorted(batch + '/' + table + '.csv' for table in CONTRACT['profiles'][profile])\n    require(sorted(x['key'] for x in files) == expected, 'FILE_SET')\n    require(sum(x['rows'] for x in files) == manifest['source_rows'], 'ROW_METADATA')\n    versions = {}\n    for item in files:\n        name = item['key']\n        data, vid = fetch(client, bucket, name, item['bytes'])\n        require(len(data) == item['bytes'], 'SIZE')\n        require(hashlib.sha256(data).hexdigest() == item['sha256'], 'CSV_HASH')\n        versions[name] = vid\n    return dict(state='VALIDATED', batch_id=batch, manifest_sha256=digest,\n                manifest_version=version, file_count=len(files), source_rows=manifest['source_rows'],\n                profile=profile, csv_versions=versions)\n\n\ndef handler(event, context):\n    import boto3\n    try:\n        return validate(event, boto3.client('s3'), os.environ['RAW_BUCKET'])\n    except Invalid as exc:\n        return dict(state='REJECTED', reason=str(exc))\n"
+        }
+      }
+    },
+    "ReaderLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/ws-retail-quality-report",
+        "RetentionInDays": 7
+      }
+    },
+    "ReaderRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ReaderRoleAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:ListBucket",
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-quarantine-${AWS::AccountId}"
+                    }
+                  ],
+                  "Condition": {
+                    "StringLike": {
+                      "s3:prefix": "reports/B00?/*.json"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:GetObject",
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/reports/B00?/*.json"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-quarantine-${AWS::AccountId}/reports/B00?/*.json"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "ReaderLogs",
+                      "Arn"
+                    ]
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:GetObject",
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/_copy/B001/*/*.json"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/_copy/B002/*/*.json"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/_copy/B003/*/*.json"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/_copy/B004/*/*.json"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/*/batch_partition=B001/run=*/part-00000.parquet"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/*/batch_partition=B002/run=*/part-00000.parquet"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/*/batch_partition=B003/run=*/part-00000.parquet"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/*/batch_partition=B004/run=*/part-00000.parquet"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:PutObject",
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/_copy/B001/*/*.json"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/_copy/B002/*/*.json"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/_copy/B003/*/*.json"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::ws-retail-validated-${AWS::AccountId}/tables/_copy/B004/*/*.json"
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "s3:if-none-match": "*"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Reader": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "ws-retail-quality-report",
+        "Runtime": "python3.13",
+        "Timeout": 90,
+        "Handler": "index.staging_handler",
+        "Role": {
+          "Fn::GetAtt": [
+            "ReaderRole",
+            "Arn"
+          ]
+        },
+        "Environment": {
+          "Variables": {
+            "ACCOUNT_ID": {
+              "Ref": "AWS::AccountId"
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "\"\"\"Verify only the report produced for this workflow execution.\"\"\"\nimport json\nimport os\nimport re\n\n\ndef check(ok):\n    if not ok:\n        raise ValueError('Invalid or ambiguous Glue report')\n\n\ndef read_report(event, s3, account):\n    v, token = event['validation'], event['run']\n    batch = v['batch_id']\n    check(v['state'] == 'VALIDATED' and re.fullmatch(r'B00[1-5]', batch))\n    check(re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', token))\n    key = f'reports/{batch}/{token}.json'\n    matches = []\n    for zone in ('validated', 'quarantine'):\n        bucket = f'ws-retail-{zone}-{account}'\n        page = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=1)\n        if any(obj['Key'] == key for obj in page.get('Contents', [])):\n            matches.append((zone, bucket))\n    check(len(matches) == 1)\n    zone, bucket = matches[0]\n    with s3.get_object(Bucket=bucket, Key=key)['Body'] as body:\n        raw = body.read(65537)\n    check(len(raw) <= 65536)\n    report = json.loads(raw)\n    check(report['run'] == token and report['batch_id'] == batch\n          and report['sha256'] == v['manifest_sha256']\n          and report['manifest_version'] == v['manifest_version']\n          and report['rows'] == v['source_rows'])\n    files, errors = report['files'], report['errors']\n    check(isinstance(files, list) and isinstance(errors, list))\n    if zone == 'quarantine':\n        check(report['state'] == 'QUARANTINED' and errors and not files)\n    else:\n        check(report['state'] == 'VALIDATED' and not errors and len(files) == v['file_count'])\n        check({batch+'/'+f['table']+'.csv' for f in files} == set(v['csv_versions']))\n        for f in files:\n            expected = f\"tables/{f['table']}/batch_partition={batch}/run={token}/part-00000.parquet\"\n            check(f['key'] == expected and type(f['rows']) is int and f['rows'] >= 0\n                  and f['bytes'] > 0 and re.fullmatch('[a-f0-9]{64}', f['sha256']))\n        check(sum(f['rows'] for f in files) == report['rows'])\n    return dict(state=report['state'], batch_id=batch, rows=report['rows'],\n                file_count=len(files), error_count=len(errors), report_bucket=bucket,\n                report_key=key, run=token)\n\n\ndef handler(event, context):\n    import boto3\n    return read_report(event, boto3.client('s3'), os.environ['ACCOUNT_ID'])\n\nSTAGE_EXPECTED = {'B001': ['2d6b118becbdac944114be7ae9e54ad248b5df43c87f7c4d2e758adb690bb5a6', {'customer': 6000, 'customer_visit': 20650, 'employee': 784, 'event': 2880, 'payment_method': 5, 'product': 100, 'sales': 14512, 'sales_detail': 43393, 'schedule': 80, 'store': 60, 'weather_store': 87660}], 'B002': ['8606f944022a0726b0f19394c114cb0ae9b33932f97a623c47075bc8211d6cd8', {'customer_visit': 5063, 'event': 720, 'sales': 3541, 'sales_detail': 10549, 'weather_store': 21900}], 'B003': ['8883c85eef47520bfca2e064e3fcd86f6ba1d9bccba715f7e85ae60cf010b9af', {'customer_visit': 5176, 'event': 720, 'sales': 3593, 'sales_detail': 10799, 'weather_store': 21960}], 'B004': ['1fd6fb56ee15fc2e5e18f37fbd8110302ab9409b83c79c13b7d3e639e36aa7e5', {'customer': 1, 'employee': 1, 'product': 1}]}\n\"\"\"Appended to the quality reader by build_staging. Only fixed workshop batches.\"\"\"\nimport hashlib\nimport json\nimport re\nimport os\n\n\ndef stage_plan(report, expected, account):\n    batch, run = report['batch_id'], report['run']\n    check(batch in expected and re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', run))\n    sha, counts = expected[batch]\n    check(report['sha256'] == sha and report['state'] == 'VALIDATED' and report['errors'] == [])\n    check(report['rows'] == sum(counts.values()) and sorted(f['table'] for f in report['files']) == sorted(counts))\n    bucket = 'ws-retail-validated-'+account\n    plan = []\n    for f in sorted(report['files'], key=lambda item: item['table']):\n        t = f['table']\n        key = f'tables/{t}/batch_partition={batch}/run={run}/part-00000.parquet'\n        check(f['key'] == key and type(f['rows']) is int and f['rows'] == counts[t])\n        check(type(f['bytes']) is int and 8 <= f['bytes'] <= 16777216)\n        entry = dict(url=f's3://{bucket}/{key}', mandatory=True, meta=dict(content_length=f['bytes']))\n        body = json.dumps(dict(entries=[entry]), sort_keys=True).encode()\n        digest = hashlib.sha256(body).hexdigest()\n        plan.append((f, f'tables/_copy/{batch}/{run}/{t}-{digest}.json', body, digest))\n    return plan\n\n\ndef prepare_stage(event, s3, account, expected):\n    validation, run = event['validation'], event['run']\n    batch = validation['batch_id']\n    check(batch in expected and validation['manifest_sha256'] == expected[batch][0])\n    replay = event['execution'] in ('stage-replay-b004-v2', 'commit-replay-b004-v1')\n    if replay:\n        check(batch == 'B004' and run == 'b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40')\n    quality = read_report(event, s3, account)\n    check(quality['state'] == 'VALIDATED')\n    bucket = quality['report_bucket']\n    with s3.get_object(Bucket=bucket, Key=quality['report_key'])['Body'] as stream:\n        report = json.loads(stream.read(65537))\n    check(report['batch_id'] == batch and report['run'] == run\n          and report['manifest_version'] == validation['manifest_version'])\n    plan = stage_plan(report, expected, account)\n    for f, _, _, _ in plan:\n        with s3.get_object(Bucket=bucket, Key=f['key'])['Body'] as stream:\n            data = stream.read(f['bytes']+1)\n        check(len(data) == f['bytes'] and data[:4] == data[-4:] == b'PAR1'\n              and hashlib.sha256(data).hexdigest() == f['sha256'])\n    for _, key, body, _ in plan:\n        if replay:\n            with s3.get_object(Bucket=bucket, Key=key)['Body'] as stream:\n                check(stream.read(len(body)+1) == body)\n            continue\n        try:\n            s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType='application/json', IfNoneMatch='*')\n        except Exception as exc:\n            if getattr(exc, 'response', {}).get('ResponseMetadata', {}).get('HTTPStatusCode') != 412:\n                raise\n            with s3.get_object(Bucket=bucket, Key=key)['Body'] as stream:\n                check(stream.read(len(body)+1) == body)\n    return dict(intent='verify' if replay else 'stage', batch=batch, run=run, sha=report['sha256'], hashes=''.join(item[3] for item in plan))\n\n\ndef staging_handler(event, context):\n    if event.get('mode') != 'stage':\n        return handler(event, context)\n    import boto3\n    return prepare_stage(event, boto3.client('s3'), os.environ['ACCOUNT_ID'], STAGE_EXPECTED)\n"
+        },
+        "MemorySize": 256
+      }
+    },
+    "WorkflowRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "states.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnEquals": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:ws-retail-workflow"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "WorkflowRoleAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "lambda:InvokeFunction",
+                  "Resource": [
+                    {
+                      "Fn::GetAtt": [
+                        "Validator",
+                        "Arn"
+                      ]
+                    },
+                    {
+                      "Fn::GetAtt": [
+                        "Reader",
+                        "Arn"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "glue:StartJobRun",
+                    "glue:GetJobRun",
+                    "glue:GetJobRuns",
+                    "glue:BatchStopJobRun"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/ws-retail-etl"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "redshift-data:BatchExecuteStatement",
+                    "redshift-data:ExecuteStatement",
+                    "redshift-serverless:GetCredentials"
+                  ],
+                  "Resource": {
+                    "Ref": "WorkgroupArn"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "redshift-data:DescribeStatement",
+                    "redshift-data:GetStatementResult"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Workflow": {
+      "Type": "AWS::StepFunctions::StateMachine",
+      "Properties": {
+        "StateMachineName": "ws-retail-workflow",
+        "StateMachineType": "STANDARD",
+        "RoleArn": {
+          "Fn::GetAtt": [
+            "WorkflowRole",
+            "Arn"
+          ]
+        },
+        "DefinitionString": "{\"StartAt\":\"RouteIdentity\",\"TimeoutSeconds\":1200,\"States\":{\"ValidateManifest\":{\"Type\":\"Task\",\"Resource\":\"${ValidatorArn}\",\"TimeoutSeconds\":75,\"ResultPath\":\"$.validation\",\"Retry\":[{\"ErrorEquals\":[\"Lambda.ServiceException\",\"Lambda.AWSLambdaException\",\"Lambda.SdkClientException\",\"Lambda.TooManyRequestsException\"],\"IntervalSeconds\":2,\"MaxAttempts\":2,\"BackoffRate\":2}],\"Catch\":[{\"ErrorEquals\":[\"States.ALL\"],\"Next\":\"ValidatorError\"}],\"Next\":\"CheckResult\"},\"CheckResult\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.validation.state\",\"StringEquals\":\"VALIDATED\",\"Next\":\"PrepareRun\"}],\"Default\":\"Rejected\"},\"PrepareRun\":{\"Type\":\"Pass\",\"Parameters\":{\"run.$\":\"States.UUID()\"},\"ResultPath\":\"$.etl\",\"Next\":\"RunGlueJob\"},\"RunGlueJob\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::glue:startJobRun.sync\",\"Parameters\":{\"JobName\":\"ws-retail-etl\",\"Arguments\":{\"--BATCH_ID.$\":\"$.validation.batch_id\",\"--MANIFEST_VERSION.$\":\"$.validation.manifest_version\",\"--RUN_TOKEN.$\":\"$.etl.run\"}},\"TimeoutSeconds\":900,\"ResultPath\":\"$.glue\",\"Catch\":[{\"ErrorEquals\":[\"States.ALL\"],\"ResultPath\":\"$.failure\",\"Next\":\"ETLError\"}],\"Next\":\"ReadQualityReport\"},\"ReadQualityReport\":{\"Type\":\"Task\",\"Resource\":\"${ReaderArn}\",\"Parameters\":{\"validation.$\":\"$.validation\",\"run.$\":\"$.etl.run\"},\"TimeoutSeconds\":40,\"ResultPath\":\"$.quality\",\"Catch\":[{\"ErrorEquals\":[\"States.ALL\"],\"ResultPath\":\"$.failure\",\"Next\":\"ReportError\"}],\"Next\":\"CheckDataQuality\"},\"CheckDataQuality\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.quality.state\",\"StringEquals\":\"VALIDATED\",\"Next\":\"PrepareStage\"},{\"Variable\":\"$.quality.state\",\"StringEquals\":\"QUARANTINED\",\"Next\":\"Quarantined\"}],\"Default\":\"ReportError\"},\"ETLPassed\":{\"Type\":\"Succeed\"},\"Quarantined\":{\"Type\":\"Succeed\"},\"ETLError\":{\"Type\":\"Fail\",\"Error\":\"GlueJobFailed\"},\"ReportError\":{\"Type\":\"Fail\",\"Error\":\"QualityReportError\"},\"Rejected\":{\"Type\":\"Fail\",\"Error\":\"ManifestRejected\",\"CausePath\":\"$.validation.reason\"},\"ValidatorError\":{\"Type\":\"Fail\",\"Error\":\"ValidatorError\",\"Cause\":\"Inspect execution history and Lambda logs\"},\"Initialize\":{\"Type\":\"Pass\",\"Parameters\":{\"token.$\":\"States.UUID()\"},\"Next\":\"Submit\"},\"Submit\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:executeStatement\",\"Parameters\":{\"WorkgroupName\":\"ws-retail-wg\",\"Database\":\"retail\",\"ClientToken.$\":\"$.token\",\"StatementName\":\"ws-retail-identity\",\"Sql\":\"SELECT CAST(current_database() AS VARCHAR(128)) AS db_name, CAST(current_user AS VARCHAR(128)) AS db_user\"},\"ResultSelector\":{\"id.$\":\"$.Id\"},\"ResultPath\":\"$.query\",\"Next\":\"WaitForQuery\"},\"WaitForQuery\":{\"Type\":\"Wait\",\"Seconds\":5,\"Next\":\"Describe\"},\"Describe\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:describeStatement\",\"Parameters\":{\"Id.$\":\"$.query.id\"},\"ResultPath\":\"$.statement\",\"Next\":\"CheckStatus\"},\"CheckStatus\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"FINISHED\",\"Next\":\"ReadIdentity\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"SUBMITTED\",\"Next\":\"WaitForQuery\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"PICKED\",\"Next\":\"WaitForQuery\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"STARTED\",\"Next\":\"WaitForQuery\"}],\"Default\":\"QueryFailed\"},\"ReadIdentity\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:getStatementResult\",\"Parameters\":{\"Id.$\":\"$.query.id\"},\"ResultPath\":\"$.result\",\"Next\":\"CheckDatabase\"},\"CheckDatabase\":{\"Type\":\"Choice\",\"Choices\":[{\"And\":[{\"Variable\":\"$.result.Records[0][0].StringValue\",\"StringEquals\":\"retail\"},{\"Variable\":\"$.result.Records[0][1].StringValue\",\"IsPresent\":true},{\"Not\":{\"Variable\":\"$.result.Records[0][1].StringValue\",\"StringEquals\":\"wsadmin\"}}],\"Next\":\"Connected\"}],\"Default\":\"IdentityMismatch\"},\"Connected\":{\"Type\":\"Pass\",\"Parameters\":{\"state\":\"REDSHIFT_CONNECTED\",\"statement_id.$\":\"$.query.id\",\"database.$\":\"$.result.Records[0][0].StringValue\",\"db_user.$\":\"$.result.Records[0][1].StringValue\"},\"End\":true},\"QueryFailed\":{\"Type\":\"Fail\",\"Error\":\"RedshiftQueryFailed\"},\"IdentityMismatch\":{\"Type\":\"Fail\",\"Error\":\"UnexpectedDatabaseIdentity\"},\"RouteIdentity\":{\"Type\":\"Choice\",\"Choices\":[{\"And\":[{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"workflow-identity-v1\"},{\"Variable\":\"$.identity_probe\",\"IsPresent\":true},{\"Variable\":\"$.identity_probe\",\"BooleanEquals\":true},{\"Variable\":\"$.batch_id\",\"IsPresent\":false}],\"Next\":\"Initialize\"},{\"And\":[{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"workflow-call-v1\"},{\"Variable\":\"$.procedure_probe\",\"IsPresent\":true},{\"Variable\":\"$.procedure_probe\",\"BooleanEquals\":true},{\"Variable\":\"$.batch_id\",\"IsPresent\":false}],\"Next\":\"PrepareCall\"},{\"And\":[{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"workflow-temp-copy-v1\"},{\"Variable\":\"$.copy_probe\",\"IsPresent\":true},{\"Variable\":\"$.copy_probe\",\"StringEquals\":\"b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40\"},{\"Variable\":\"$.batch_id\",\"IsPresent\":false}],\"Next\":\"PrepareCopyProbe\"},{\"And\":[{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"stage-replay-b004-v2\"},{\"Variable\":\"$.stage_replay\",\"IsPresent\":true},{\"Variable\":\"$.stage_replay\",\"StringEquals\":\"b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40\"},{\"Variable\":\"$.batch_id\",\"IsPresent\":false}],\"Next\":\"ReplayEvidence\"},{\"And\":[{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"commit-replay-b004-v1\"},{\"Variable\":\"$.commit_replay\",\"IsPresent\":true},{\"Variable\":\"$.commit_replay\",\"StringEquals\":\"b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40\"},{\"Variable\":\"$.batch_id\",\"IsPresent\":false}],\"Next\":\"ReplayEvidence\"}],\"Default\":\"ValidateManifest\"},\"PrepareCall\":{\"Type\":\"Pass\",\"Parameters\":{\"token.$\":\"States.UUID()\"},\"Next\":\"SubmitCall\"},\"SubmitCall\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:executeStatement\",\"Parameters\":{\"WorkgroupName\":\"ws-retail-wg\",\"Database\":\"retail\",\"StatementName\":\"ws-retail-procedure-probe\",\"ClientToken.$\":\"$.token\",\"Sql\":\"CALL ws_etl.sp_access_probe()\"},\"ResultSelector\":{\"id.$\":\"$.Id\"},\"ResultPath\":\"$.query\",\"Next\":\"WaitForCall\"},\"WaitForCall\":{\"Type\":\"Wait\",\"Seconds\":5,\"Next\":\"DescribeCall\"},\"DescribeCall\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:describeStatement\",\"Parameters\":{\"Id.$\":\"$.query.id\"},\"ResultPath\":\"$.statement\",\"Next\":\"CheckCall\"},\"CheckCall\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"FINISHED\",\"Next\":\"CallComplete\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"SUBMITTED\",\"Next\":\"WaitForCall\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"PICKED\",\"Next\":\"WaitForCall\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"STARTED\",\"Next\":\"WaitForCall\"}],\"Default\":\"CallFailed\"},\"CallComplete\":{\"Type\":\"Pass\",\"Parameters\":{\"state\":\"PROCEDURE_CALLED\",\"statement_id.$\":\"$.query.id\",\"status.$\":\"$.statement.Status\",\"database.$\":\"$.statement.Database\",\"sql.$\":\"$.statement.QueryString\"},\"End\":true},\"CallFailed\":{\"Type\":\"Fail\",\"Error\":\"ProcedureCallFailed\"},\"PrepareCopyProbe\":{\"Type\":\"Pass\",\"Parameters\":{\"token.$\":\"States.UUID()\"},\"Next\":\"SubmitCopyProbe\"},\"SubmitCopyProbe\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:batchExecuteStatement\",\"Parameters\":{\"WorkgroupName\":\"ws-retail-wg\",\"Database\":\"retail\",\"StatementName\":\"ws-b004-temp-copy-v1\",\"ClientToken.$\":\"$.token\",\"Sqls\":[\"CALL ws_etl.sp_access_probe()\",\"CREATE TEMP TABLE ws_identity_guard (ok INTEGER NOT NULL)\",\"CREATE TEMP TABLE ws_identity_customer (\\n    customer_id INTEGER NOT NULL,\\n    full_name VARCHAR(256) NOT NULL,\\n    age INTEGER NOT NULL,\\n    gender VARCHAR(256) NOT NULL,\\n    location VARCHAR(256) NOT NULL,\\n    customer_membership VARCHAR(256) NOT NULL,\\n    batch_id VARCHAR(64) NOT NULL\\n) DISTSTYLE EVEN\",\"COPY ws_identity_customer FROM 's3://ws-retail-validated-472158500761/tables/_copy/B004/b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40/customer-0549c2cae0357db9a3069a4658cad51da38947f087c2bab06ceb4c842952fee9.json' IAM_ROLE default FORMAT AS PARQUET MANIFEST\",\"INSERT INTO ws_identity_guard\\nSELECT CASE WHEN COUNT(*)=1 AND COUNT(CASE WHEN batch_id='B004' AND customer_id=1 AND SHA2(full_name,256)='3fdd1b42ccfc1d443be887aa6beac6a705931055048e2daf1cd85e334d380785' AND age=55 AND gender='Female' AND location='Halifax' AND customer_membership='Platinum'\\n THEN 1 END)=1 THEN 1 ELSE NULL END FROM ws_identity_customer\",\"CREATE TEMP TABLE ws_identity_employee (\\n    employee_id INTEGER NOT NULL,\\n    employee_name VARCHAR(256) NOT NULL,\\n    age INTEGER NOT NULL,\\n    gender VARCHAR(256) NOT NULL,\\n    schedule_id INTEGER NOT NULL,\\n    store_id INTEGER NOT NULL,\\n    batch_id VARCHAR(64) NOT NULL\\n) DISTSTYLE EVEN\",\"COPY ws_identity_employee FROM 's3://ws-retail-validated-472158500761/tables/_copy/B004/b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40/employee-ac8337f41727ab35829976a657d9965537cb553dfea28fb09fed188479662255.json' IAM_ROLE default FORMAT AS PARQUET MANIFEST\",\"INSERT INTO ws_identity_guard\\nSELECT CASE WHEN COUNT(*)=1 AND COUNT(CASE WHEN batch_id='B004' AND employee_id=1 AND SHA2(employee_name,256)='07f4e0cf8b018dd542478028804cada223b662ddab0285cb6de1680820de977a' AND age=32 AND gender='Female' AND schedule_id=1 AND store_id=1\\n THEN 1 END)=1 THEN 1 ELSE NULL END FROM ws_identity_employee\",\"CREATE TEMP TABLE ws_identity_product (\\n    product_id INTEGER NOT NULL,\\n    product_name VARCHAR(256) NOT NULL,\\n    price DECIMAL(12,2) NOT NULL,\\n    main_ingredient VARCHAR(256) NOT NULL,\\n    batch_id VARCHAR(64) NOT NULL\\n) DISTSTYLE EVEN\",\"COPY ws_identity_product FROM 's3://ws-retail-validated-472158500761/tables/_copy/B004/b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40/product-a1fffaf771114b3a4245e68d43b0c45221ca8ebc6ce651022a5f18055623545b.json' IAM_ROLE default FORMAT AS PARQUET MANIFEST\",\"INSERT INTO ws_identity_guard\\nSELECT CASE WHEN COUNT(*)=1 AND COUNT(CASE WHEN batch_id='B004' AND product_id=1 AND product_name='Mood Enhancer with Magnesium' AND price=20.44 AND main_ingredient='Magnesium'\\n THEN 1 END)=1 THEN 1 ELSE NULL END FROM ws_identity_product\"]},\"ResultSelector\":{\"id.$\":\"$.Id\"},\"ResultPath\":\"$.query\",\"Next\":\"WaitForCopyProbe\"},\"WaitForCopyProbe\":{\"Type\":\"Wait\",\"Seconds\":5,\"Next\":\"DescribeCopyProbe\"},\"DescribeCopyProbe\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:describeStatement\",\"Parameters\":{\"Id.$\":\"$.query.id\"},\"ResultPath\":\"$.statement\",\"Next\":\"CheckCopyProbe\"},\"CheckCopyProbe\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"FINISHED\",\"Next\":\"CopyProbeComplete\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"SUBMITTED\",\"Next\":\"WaitForCopyProbe\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"PICKED\",\"Next\":\"WaitForCopyProbe\"},{\"Variable\":\"$.statement.Status\",\"StringEquals\":\"STARTED\",\"Next\":\"WaitForCopyProbe\"}],\"Default\":\"CopyProbeFailed\"},\"CopyProbeComplete\":{\"Type\":\"Pass\",\"Parameters\":{\"state\":\"TEMP_COPY_MATCH\",\"statement_id.$\":\"$.query.id\",\"status.$\":\"$.statement.Status\",\"database.$\":\"$.statement.Database\",\"run\":\"b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40\"},\"End\":true},\"CopyProbeFailed\":{\"Type\":\"Fail\",\"Error\":\"TemporaryCopyFailed\"},\"ReplayEvidence\":{\"Type\":\"Pass\",\"Parameters\":{\"validation.$\":\"$.prior_validation\",\"etl\":{\"run\":\"b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40\"}},\"Next\":\"PrepareStage\"},\"PrepareStage\":{\"Type\":\"Task\",\"Resource\":\"${ReaderArn}\",\"TimeoutSeconds\":95,\"Parameters\":{\"mode\":\"stage\",\"execution.$\":\"$$.Execution.Name\",\"validation.$\":\"$.validation\",\"run.$\":\"$.etl.run\"},\"ResultPath\":\"$.stagePlan\",\"Next\":\"CheckStageIntent\"},\"SubmitStage\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:executeStatement\",\"Parameters\":{\"Database\":\"retail\",\"WorkgroupName\":\"ws-retail-wg\",\"StatementName\":\"ws-stage-v1\",\"ClientToken.$\":\"States.Format('stage-c1-{}', $.stagePlan.run)\",\"Sql\":\"CALL ws_etl.sp_stage_v1(:batch, :run_id, :sha, :hashes, :intent)\",\"Parameters\":[{\"Name\":\"batch\",\"Value.$\":\"$.stagePlan.batch\"},{\"Name\":\"run_id\",\"Value.$\":\"$.stagePlan.run\"},{\"Name\":\"sha\",\"Value.$\":\"$.stagePlan.sha\"},{\"Name\":\"intent\",\"Value.$\":\"$.stagePlan.intent\"},{\"Name\":\"hashes\",\"Value.$\":\"$.stagePlan.hashes\"}]},\"ResultSelector\":{\"id.$\":\"$.Id\"},\"ResultPath\":\"$.stageQuery\",\"Next\":\"WaitStage\"},\"WaitStage\":{\"Type\":\"Wait\",\"Seconds\":5,\"Next\":\"DescribeStage\"},\"DescribeStage\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:describeStatement\",\"Parameters\":{\"Id.$\":\"$.stageQuery.id\"},\"ResultPath\":\"$.stageResult\",\"Next\":\"CheckStage\"},\"CheckStage\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.stageResult.Status\",\"StringEquals\":\"FINISHED\",\"Next\":\"StageComplete\"},{\"Variable\":\"$.stageResult.Status\",\"StringEquals\":\"SUBMITTED\",\"Next\":\"WaitStage\"},{\"Variable\":\"$.stageResult.Status\",\"StringEquals\":\"PICKED\",\"Next\":\"WaitStage\"},{\"Variable\":\"$.stageResult.Status\",\"StringEquals\":\"STARTED\",\"Next\":\"WaitStage\"}],\"Default\":\"StageFailed\"},\"StageComplete\":{\"Type\":\"Pass\",\"Parameters\":{\"state\":\"STAGE_VERIFIED\",\"batch.$\":\"$.stagePlan.batch\",\"statement_id.$\":\"$.stageQuery.id\",\"run.$\":\"$.stagePlan.run\"},\"ResultPath\":\"$.staging\",\"Next\":\"SubmitCommit\"},\"StageFailed\":{\"Type\":\"Fail\",\"Error\":\"StageFailed\"},\"InvalidCommitIntent\":{\"Type\":\"Fail\",\"Error\":\"InvalidCommitIntent\"},\"VerifyOnly\":{\"Type\":\"Pass\",\"Result\":\"verify\",\"ResultPath\":\"$.commitIntent\",\"Next\":\"SubmitStage\"},\"CommitAllowed\":{\"Type\":\"Pass\",\"Result\":\"commit\",\"ResultPath\":\"$.commitIntent\",\"Next\":\"SubmitStage\"},\"SubmitCommit\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:executeStatement\",\"Parameters\":{\"Database\":\"retail\",\"WorkgroupName\":\"ws-retail-wg\",\"StatementName\":\"ws-commit-v1\",\"ClientToken.$\":\"States.Format('commit-v1-{}-{}', $.commitIntent, $.stagePlan.run)\",\"Sql\":\"CALL ws_etl.sp_commit_v1(:batch, :run_id, :sha, :intent)\",\"Parameters\":[{\"Name\":\"batch\",\"Value.$\":\"$.stagePlan.batch\"},{\"Name\":\"run_id\",\"Value.$\":\"$.stagePlan.run\"},{\"Name\":\"sha\",\"Value.$\":\"$.stagePlan.sha\"},{\"Name\":\"intent\",\"Value.$\":\"$.commitIntent\"}]},\"ResultSelector\":{\"id.$\":\"$.Id\"},\"ResultPath\":\"$.commitQuery\",\"Next\":\"WaitCommit\"},\"WaitCommit\":{\"Type\":\"Wait\",\"Seconds\":5,\"Next\":\"DescribeCommit\"},\"DescribeCommit\":{\"Type\":\"Task\",\"Resource\":\"arn:aws:states:::aws-sdk:redshiftdata:describeStatement\",\"Parameters\":{\"Id.$\":\"$.commitQuery.id\"},\"ResultPath\":\"$.commitResult\",\"Next\":\"CheckCommit\"},\"CheckCommit\":{\"Type\":\"Choice\",\"Choices\":[{\"Variable\":\"$.commitResult.Status\",\"StringEquals\":\"FINISHED\",\"Next\":\"CommitComplete\"},{\"Variable\":\"$.commitResult.Status\",\"StringEquals\":\"SUBMITTED\",\"Next\":\"WaitCommit\"},{\"Variable\":\"$.commitResult.Status\",\"StringEquals\":\"PICKED\",\"Next\":\"WaitCommit\"},{\"Variable\":\"$.commitResult.Status\",\"StringEquals\":\"STARTED\",\"Next\":\"WaitCommit\"},{\"Variable\":\"$.commitResult.Error\",\"IsPresent\":true,\"Next\":\"CommitSqlError\"}],\"Default\":\"CommitFailed\"},\"CommitSqlError\":{\"Type\":\"Fail\",\"Error\":\"WarehouseSqlFailed\",\"CausePath\":\"$.commitResult.Error\"},\"CommitFailed\":{\"Type\":\"Fail\",\"Error\":\"WarehouseCommitFailed\"},\"CommitComplete\":{\"Type\":\"Pass\",\"Parameters\":{\"state\":\"WAREHOUSE_CONFIRMED\",\"intent.$\":\"$.commitIntent\",\"batch.$\":\"$.stagePlan.batch\",\"run.$\":\"$.stagePlan.run\",\"statement_id.$\":\"$.commitQuery.id\"},\"ResultPath\":\"$.warehouse\",\"Next\":\"ETLPassed\"},\"CheckStageIntent\":{\"Type\":\"Choice\",\"Choices\":[{\"And\":[{\"Or\":[{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"commit-replay-b004-v1\"},{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"stage-replay-b004-v2\"}]},{\"Variable\":\"$.stagePlan.intent\",\"StringEquals\":\"verify\"},{\"Variable\":\"$.stagePlan.batch\",\"StringEquals\":\"B004\"},{\"Variable\":\"$.stagePlan.run\",\"StringEquals\":\"b2b0e8b2-c0c6-45be-a8e1-f5869daa4e40\"},{\"Variable\":\"$.stagePlan.sha\",\"StringEquals\":\"1fd6fb56ee15fc2e5e18f37fbd8110302ab9409b83c79c13b7d3e639e36aa7e5\"}],\"Next\":\"VerifyOnly\"},{\"And\":[{\"Not\":{\"Or\":[{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"commit-replay-b004-v1\"},{\"Variable\":\"$$.Execution.Name\",\"StringEquals\":\"stage-replay-b004-v2\"}]}},{\"Variable\":\"$.stagePlan.intent\",\"StringEquals\":\"stage\"},{\"Variable\":\"$.quality.state\",\"IsPresent\":true},{\"Variable\":\"$.quality.state\",\"StringEquals\":\"VALIDATED\"},{\"Variable\":\"$.stagePlan.batch\",\"StringEqualsPath\":\"$.validation.batch_id\"},{\"Variable\":\"$.stagePlan.sha\",\"StringEqualsPath\":\"$.validation.manifest_sha256\"},{\"Variable\":\"$.stagePlan.run\",\"StringEqualsPath\":\"$.etl.run\"}],\"Next\":\"CommitAllowed\"}],\"Default\":\"InvalidCommitIntent\"}}}",
+        "DefinitionSubstitutions": {
+          "ValidatorArn": {
+            "Fn::GetAtt": [
+              "Validator",
+              "Arn"
+            ]
+          },
+          "ReaderArn": {
+            "Fn::GetAtt": [
+              "Reader",
+              "Arn"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "Parameters": {
+    "WorkgroupArn": {
+      "Type": "String",
+      "AllowedPattern": "arn:aws:redshift-serverless:ap-southeast-1:472158500761:workgroup/[a-f0-9-]{36}"
+    }
+  },
+  "Outputs": {
+    "WorkflowArn": {
+      "Value": {
+        "Ref": "Workflow"
+      }
+    }
+  }
+}

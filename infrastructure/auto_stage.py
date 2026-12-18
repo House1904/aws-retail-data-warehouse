@@ -72,7 +72,11 @@ def prepare(session, sf):
         current = json.loads(current)
     proposed = build.generate()
     require(proposed==json.loads(build.PATH.read_text(encoding='utf-8')), 'Rebuild staging template')
-    require(current in (build.base.generate(),build.prior_stage(),proposed),'Unexpected stack template')
+    supported = current in (build.base.generate(),build.prior_stage(),proposed)
+    if not supported:
+        from infrastructure import build_commit
+        require(current==build_commit.generate(),'Unexpected stack template')
+        proposed=current
     live = json.loads(sf.describe_state_machine(stateMachineArn=call.w.ARN)['definition'])
     require(live==json.loads(call.w.resolved(current,live)),'Live definition changed')
     check = sf.validate_state_machine_definition(definition=call.w.resolved(proposed,live),type='STANDARD')
