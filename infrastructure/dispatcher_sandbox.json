@@ -1,0 +1,168 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "Logs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/ws-retail-dispatch-sandbox",
+        "RetentionInDays": 1
+      }
+    },
+    "Queue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "QueueName": "ws-retail-dispatch-sandbox",
+        "SqsManagedSseEnabled": true,
+        "VisibilityTimeout": 40,
+        "MessageRetentionPeriod": 600
+      }
+    },
+    "Ledger": {
+      "Type": "AWS::DynamoDB::Table",
+      "Properties": {
+        "TableName": "ws-retail-dispatch-sandbox",
+        "BillingMode": "PAY_PER_REQUEST",
+        "AttributeDefinitions": [
+          {
+            "AttributeName": "pk",
+            "AttributeType": "S"
+          }
+        ],
+        "KeySchema": [
+          {
+            "AttributeName": "pk",
+            "KeyType": "HASH"
+          }
+        ]
+      }
+    },
+    "Role": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "SandboxOnly",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Logs",
+                      "Arn"
+                    ]
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "sqs:ReceiveMessage",
+                    "sqs:DeleteMessage"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Queue",
+                      "Arn"
+                    ]
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Ledger",
+                      "Arn"
+                    ]
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:PutItem",
+                    "dynamodb:DeleteItem"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Ledger",
+                      "Arn"
+                    ]
+                  },
+                  "Condition": {
+                    "ForAllValues:StringEquals": {
+                      "dynamodb:LeadingKeys": [
+                        "LOCK#PIPELINE"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObjectVersion"
+                  ],
+                  "Resource": [
+                    "arn:aws:s3:::ws-retail-raw-472158500761/B004/manifest.json",
+                    "arn:aws:s3:::ws-retail-raw-472158500761/B005/manifest.json"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Consumer": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "ws-retail-dispatch-sandbox",
+        "Handler": "index.handler",
+        "Runtime": "python3.13",
+        "Timeout": 30,
+        "MemorySize": 256,
+        "Role": {
+          "Fn::GetAtt": [
+            "Role",
+            "Arn"
+          ]
+        },
+        "Code": {
+          "ZipFile": "APPROVED = {'B001': '2d6b118becbdac944114be7ae9e54ad248b5df43c87f7c4d2e758adb690bb5a6', 'B002': '8606f944022a0726b0f19394c114cb0ae9b33932f97a623c47075bc8211d6cd8', 'B003': '8883c85eef47520bfca2e064e3fcd86f6ba1d9bccba715f7e85ae60cf010b9af', 'B004': '1fd6fb56ee15fc2e5e18f37fbd8110302ab9409b83c79c13b7d3e639e36aa7e5', 'B005': 'c84a6eb4bd132ea25dc31656c439cc8d78ca6d17cc67a9ef12b6bc09f29db37f'}\n\"\"\"One bounded ledger for the five demo batches. No AWS imports required.\"\"\"\nimport re\n\n\ndef decide(ledger, batch, digest, approved):\n    if batch not in approved or not re.fullmatch(r'B00[1-5]', batch):\n        raise ValueError('unknown batch')\n    previous = ledger['batches'].get(batch)\n    if digest != approved[batch] or (previous and previous['sha256'] != digest):\n        return 'CONFLICT'\n    if previous:\n        return {'COMMITTED': 'REPLAY', 'IN_PROGRESS': 'BUSY',\n                'QUARANTINED': 'QUARANTINED', 'FAILED': 'REVIEW'}[previous['state']]\n    return 'READY' if int(batch[1:]) == ledger['committed'] + 1 else 'WAIT'\n\n\n\n\"\"\"Pure routing check for the fixed workshop sequence. No message acknowledgments.\"\"\"\nimport hashlib\nimport json\n\n\n\ndef classify(row, approved, batch, version, blob):\n    if not isinstance(version,str) or version.strip() in ('','null'):\n        raise ValueError('Missing S3 version')\n    digest = hashlib.sha256(blob).hexdigest()\n    if digest != approved.get(batch):\n        return 'CONFLICT'\n    doc = json.loads(blob)\n    if doc.get('batch_id') != batch or doc.get('sequence_no') != int(batch[1:]):\n        return 'CONFLICT'\n    n = row['committed']\n    entries = row['batches']\n    if not 0 <= n <= len(approved):\n        raise ValueError('Invalid checkpoint')\n    for i in range(1,int(n)+1):\n        key = f'B{i:03d}'\n        if key not in entries or decide(row,key,approved[key],approved)!='REPLAY':\n            raise ValueError('Invalid committed history '+key)\n    for key,item in entries.items():\n        if key not in approved or item.get('sha256')!=approved[key]:\n            return 'CONFLICT'\n        if int(key[1:])>n and (int(key[1:])!=n+1 or item.get('state') not in\n                               ('IN_PROGRESS','FAILED','QUARANTINED')):\n            raise ValueError('Invalid pending history')\n    item = entries.get(batch,{})\n    if 'manifest_version' in item and item['manifest_version'] != version:\n        return 'CONFLICT'\n    return decide(row,batch,digest,approved)\n\n\"\"\"Prepare a durable handoff after the dispatcher owns a RESERVED slot.\"\"\"\nimport hashlib\nimport json\n\n\n\ndef prepare(row, slot_key, approved, batch, version, blob, bucket, owner):\n    if not owner or not bucket or not slot_key or slot_key==row['pk']:\n        raise ValueError('Invalid claim identity')\n    route=classify(row,approved,batch,version,blob)\n    if route!='READY':\n        return route,None\n    if row['rev']<1 or row['committed']!=int(batch[1:])-1 or batch in row['batches']:\n        raise ValueError('Unexpected ledger')\n    name='ws-'+batch+'-'+approved[batch]\n    event=dict(batch_id=batch,sequence_no=int(batch[1:]),bucket=bucket,key=batch+'/manifest.json',\n               version_id=version,expected_sha256=approved[batch],owner=owner,execution_name=name)\n    entry=dict(state='IN_PROGRESS',owner=owner,sha256=approved[batch],manifest_version=version)\n    return route,dict(key=row['pk'],slot=slot_key,rev=row['rev'],committed=row['committed'],\n                      batch=batch,entry=entry,name=name,\n                      payload=json.dumps(event,sort_keys=True,separators=(',',':')))\n\n\ndef request(table,plan,workflow=None):\n    from boto3.dynamodb.types import TypeSerializer\n    enc=TypeSerializer().serialize\n    items=[\n        {'Update':dict(TableName=table,Key={'pk':enc(plan['slot'])},\n            ConditionExpression='#o=:owner AND #p=:reserved',\n            UpdateExpression='SET #p=:starting, execution_name=:name, payload_json=:body',\n            ExpressionAttributeNames={'#o':'owner','#p':'phase'},\n            ExpressionAttributeValues={':owner':enc(plan['entry']['owner']),':reserved':enc('RESERVED'),\n                ':starting':enc('STARTING'),':name':enc(plan['name']),':body':enc(plan['payload'])})},\n        {'Update':dict(TableName=table,Key={'pk':enc(plan['key'])},\n            ConditionExpression='#r=:rev AND #c=:prior AND attribute_not_exists(#b.#id)',\n            UpdateExpression='SET #b.#id=:entry, #r=#r+:one',\n            ExpressionAttributeNames={'#r':'rev','#c':'committed','#b':'batches','#id':plan['batch']},\n            ExpressionAttributeValues={':rev':enc(plan['rev']),':prior':enc(plan['committed']),\n                                       ':entry':enc(plan['entry']),':one':enc(1)})}]\n    if workflow:\n        slot=items[0]['Update']\n        slot['UpdateExpression'] += ', workflow_arn=:wf'\n        slot['ExpressionAttributeValues'][':wf']=enc(workflow)\n    token=hashlib.sha256(json.dumps(items,sort_keys=True).encode()).hexdigest()[:36]\n    return dict(TransactItems=items,ClientRequestToken=token)\n\n\"\"\"Validate a trusted DescribeExecution response before closing a durable claim.\"\"\"\nimport hashlib\nimport json\nimport re\n\n\nTOTALS = {'B001':(176124,11),'B002':(41773,5),'B003':(42248,5),'B004':(3,3),'B005':(7,5)}\n\n\ndef ensure(ok):\n    if not ok:\n        raise ValueError('Unexpected dispatch evidence')\n\n\ndef outcome(row,slot,found,approved,workflow,account):\n    ensure(slot['phase']=='STARTED' and slot['workflow_arn']==workflow and slot['owner'])\n    ensure(workflow==f'arn:aws:states:ap-southeast-1:{account}:stateMachine:ws-retail-workflow')\n    batch=f\"B{int(row['committed'])+1:03d}\"\n    ensure(batch in TOTALS and row['rev']>=1 and row['pk']!=slot['pk'])\n    expected_keys={f'B{i:03d}' for i in range(1,int(batch[1:])+1)}\n    ensure(set(row['batches'])==expected_keys)\n    for b in expected_keys-{batch}:\n        previous=row['batches'][b]\n        ensure(previous['state']=='COMMITTED' and previous['sha256']==approved[b])\n    entry=row['batches'][batch]\n    sha=approved[batch]\n    version=entry['manifest_version']\n    ensure(entry['state']=='IN_PROGRESS' and entry['owner']==slot['owner'] and entry['sha256']==sha)\n    ensure(isinstance(version,str) and version.strip() not in ('','null'))\n    name='ws-'+batch+'-'+sha\n    arn=workflow.replace(':stateMachine:',':execution:')+':'+name\n    event=dict(batch_id=batch,sequence_no=int(batch[1:]),key=batch+'/manifest.json',\n               bucket='ws-retail-raw-'+account,version_id=version,expected_sha256=sha,\n               owner=slot['owner'],execution_name=name)\n    ensure(slot['execution_name']==found['name']==name and slot['execution_arn']==found['executionArn']==arn)\n    ensure(found['stateMachineArn']==workflow and found['status']=='SUCCEEDED')\n    ensure(slot['payload_json']==found['input']==json.dumps(event,sort_keys=True,separators=(',',':')))\n    out=json.loads(found['output'])\n    ensure(all(out.get(k)==v for k,v in event.items()))\n    validation,quality=out['validation'],out['quality']\n    run=out['etl']['run']\n    ensure(re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',run))\n    rows,files=TOTALS[batch]\n    ensure(validation['state']=='VALIDATED' and validation['manifest_sha256']==sha\n           and validation['manifest_version']==version and validation['batch_id']==batch\n           and validation['source_rows']==rows and validation['file_count']==files)\n    ensure(quality['batch_id']==batch and quality['run']==run and quality['rows']==rows\n           and quality['report_key']==f'reports/{batch}/{run}.json')\n    rejected=batch=='B005'\n    zone='quarantine' if rejected else 'validated'\n    ensure(quality['report_bucket']==f'ws-retail-{zone}-{account}')\n    final=dict(entry,execution_arn=arn,run=run,report_bucket=quality['report_bucket'],\n               report_key=quality['report_key'],error_count=quality['error_count'])\n    if rejected:\n        ensure(quality['state']=='QUARANTINED' and quality['file_count']==0 and quality['error_count']==5)\n        ensure(not any(k in out for k in ('stagePlan','staging','warehouse','commitResult','commitIntent')))\n        final['state']='QUARANTINED'\n    else:\n        ensure(quality['state']=='VALIDATED' and quality['error_count']==0 and quality['file_count']==files)\n        plan=out['stagePlan']\n        ensure(plan['batch']==batch and plan['run']==run and plan['sha']==sha and plan['intent']=='stage')\n        ensure(out['warehouse']['intent']==out['commitIntent']=='commit')\n        for key,prefix,state in [('staging','stage','STAGE_VERIFIED'),('warehouse','commit','WAREHOUSE_CONFIRMED')]:\n            item=out[key]\n            result=out[prefix+'Result']\n            ensure(item['state']==state and item['batch']==batch and item['run']==run)\n            ensure(result['Status']=='FINISHED' and result['Id'] and result['Id']==item['statement_id']==out[prefix+'Query']['id'])\n        ensure(out['stageQuery']['id']!=out['commitQuery']['id'])\n        final.update(state='COMMITTED',statement_id=out['commitQuery']['id'])\n    return dict(row,rev=row['rev']+1,committed=row['committed']+int(not rejected),\n                batches=dict(row['batches'],**{batch:final}))\n\n\ndef finish_request(table,row,slot,after,encode):\n    # Compare both snapshots in a single transaction. Never release a newer owner's lock.\n    def item(op,obj,attrs):\n        names={'#k'+str(i):k for i,k in enumerate(attrs)}\n        values={':v'+str(i):encode(obj[k]) for i,k in enumerate(attrs)}\n        spec=dict(TableName=table,ExpressionAttributeNames=names,ExpressionAttributeValues=values,\n                  ConditionExpression=' AND '.join(f'#k{i}=:v{i}' for i in range(len(attrs))))\n        if op=='Put':\n            spec['Item']=encode(after)['M']\n        else:\n            spec['Key']={'pk':encode(obj['pk'])}\n        return {op:spec}\n    ensure(row['pk']==after['pk'] and slot['pk']!=row['pk'] and after['rev']==row['rev']+1)\n    items=[item('Put',row,['rev','committed','batches']),\n           item('Delete',slot,['phase','owner','execution_name','execution_arn','workflow_arn','payload_json'])]\n    token=hashlib.sha256(json.dumps(items,sort_keys=True).encode()).hexdigest()[:36]\n    return dict(TransactItems=items,ClientRequestToken=token)\n\n\ndef acknowledge_terminal(sqs,url,receipt,row,approved,batch,version,blob):\n    # Caller supplies a fresh, consistent ledger read and the currently received SQS handle.\n    route=classify(row,approved,batch,version,blob)\n    entry=row['batches'].get(batch,{})\n    if not receipt or entry.get('manifest_version')!=version:\n        return False\n    if route=='REPLAY' and batch!='B005' and row['committed']>=int(batch[1:]):\n        pass\n    elif route=='QUARANTINED' and batch=='B005' and row['committed']==4 and entry.get('error_count')==5:\n        pass\n    else:\n        return False\n    sqs.delete_message(QueueUrl=url,ReceiptHandle=receipt)\n    return True\n\n\"\"\"V4 dispatcher. The generated template supplies APPROVED and deploys paused.\"\"\"\nimport json\nimport os\nimport time\n\nif __package__:\n    from .dispatch_gate import classify\n    from .dispatch_claim import prepare, request\n    from .dispatch_finish import outcome, finish_request, acknowledge_terminal\n\nSLOT = 'LOCK#PIPELINE'\nLEDGER = 'STATE#PIPELINE'\n\n\ndef reserve(table, key, owner, now):\n    try:\n        table.put_item(\n            Item={'pk': key, 'owner': owner, 'phase': 'RESERVED', 'since': now},\n            ConditionExpression='attribute_not_exists(pk) OR (#p = :r AND #t < :old)',\n            ExpressionAttributeNames={'#p': 'phase', '#t': 'since'},\n            ExpressionAttributeValues={':r': 'RESERVED', ':old': now - 120})\n        return True\n    except Exception as exc:\n        if getattr(exc, 'response', {}).get('Error', {}).get('Code') == 'ConditionalCheckFailedException':\n            return False\n        raise\n\n\ndef release(table, key, owner):\n    table.delete_item(Key={'pk': key}, ConditionExpression='#o = :o AND #p = :r',\n                      ExpressionAttributeNames={'#o': 'owner', '#p': 'phase'},\n                      ExpressionAttributeValues={':o': owner, ':r': 'RESERVED'})\n\n\ndef probe(table, owner, now):\n    key = 'PROBE#LOCK'\n    if not reserve(table, key, owner, now):\n        return {'state': 'PROBE_BUSY'}\n    try:\n        if reserve(table, key, owner + '-second', now):\n            raise RuntimeError('concurrent lock acquired')\n    finally:\n        release(table, key, owner)\n    return {'state': 'PROBE_OK'}\n\n\ndef parse(body, account, bucket):\n    event = json.loads(body)\n    detail = event['detail']\n    obj = detail['object']\n    key = obj['key']\n    batch = key.split('/')[0]\n    version = obj.get('version-id')\n    if (event['source'] != 'aws.s3' or event['detail-type'] != 'Object Created'\n            or event['account'] != account or event['region'] != 'ap-southeast-1'\n            or detail['bucket']['name'] != bucket or batch not in APPROVED\n            or key != batch + '/manifest.json' or not isinstance(version, str)\n            or version in ('', 'null')):\n        raise ValueError('unexpected manifest event')\n    return dict(batch_id=batch, bucket=bucket, key=key, version_id=version,\n                expected_sha256=APPROVED[batch], sequence_no=int(batch[1:]))\n\n\ndef read_state(table, key):\n    return table.get_item(Key={'pk': key}, ConsistentRead=True).get('Item')\n\n\ndef ledger(table):\n    row = read_state(table, LEDGER)\n    if not row or row.get('pk') != LEDGER or row.get('rev', 0) < 1:\n        raise ValueError('Missing or invalid pipeline state')\n    return row\n\n\ndef manifest(s3, bucket, batch, version=None):\n    request = dict(Bucket=bucket, Key=batch+'/manifest.json')\n    if version is not None:\n        request['VersionId'] = version\n    obj = s3.get_object(**request)\n    with obj['Body'] as body:\n        data = body.read(32769)\n    if len(data) != obj['ContentLength'] or len(data) > 32768:\n        raise ValueError('Invalid manifest size')\n    actual = obj.get('VersionId')\n    if version is not None and version != actual:\n        raise ValueError('Unexpected S3 version')\n    return actual, data\n\n\ndef decision(row, s3, bucket, batch):\n    actual, data = manifest(s3, bucket, batch)\n    return classify(row, APPROVED, batch, actual, data)\n\n\ndef audit(table, s3, bucket):\n    if read_state(table, SLOT) is not None:\n        return {'state': 'BUSY'}\n    row = ledger(table)\n    routes = {b: decision(row, s3, bucket, b) for b in sorted(APPROVED)}\n    if ledger(table) != row or read_state(table, SLOT) is not None:\n        raise RuntimeError('Control state changed during audit')\n    return dict(state='AUDIT_COMPLETE', revision=int(row['rev']), committed=int(row['committed']),\n                decisions=routes, ready=sum(v == 'READY' for v in routes.values()))\n\n\ndef execution_arn(workflow, name):\n    if workflow.count(':') != 6 or ':stateMachine:' not in workflow:\n        raise ValueError('Expected unqualified state machine ARN')\n    return workflow.replace(':stateMachine:', ':execution:') + ':' + name\n\n\ndef confirm(table, slot, arn):\n    table.update_item(Key={'pk': SLOT},\n        ConditionExpression='#o=:o AND #p=:s AND execution_name=:n AND payload_json=:b',\n        UpdateExpression='SET #p=:r, execution_arn=:a',\n        ExpressionAttributeNames={'#o':'owner','#p':'phase'},\n        ExpressionAttributeValues={':o':slot['owner'], ':s':'STARTING', ':n':slot['execution_name'],\n            ':b':slot['payload_json'], ':r':'STARTED', ':a':arn})\n\n\ndef start(table, sf, workflow, slot):\n    name, payload = slot['execution_name'], slot['payload_json']\n    arn = execution_arn(workflow, name)\n    try:\n        result = sf.start_execution(stateMachineArn=workflow, name=name, input=payload)\n    except Exception as exc:\n        if getattr(exc, 'response', {}).get('Error', {}).get('Code')=='ExecutionAlreadyExists':\n            return {'state':'CHECK_PENDING'}\n        raise\n    if result.get('executionArn') != arn:\n        raise RuntimeError('Unconfirmed handoff')\n    confirm(table, slot, arn)\n    return {'state':'STARTED', 'execution':arn}\n\n\ndef encode_field(value):\n    from boto3.dynamodb.types import TypeSerializer\n    return TypeSerializer().serialize(value)\n\n\ndef complete_started(table, sf, env, slot, db):\n    workflow = env['WORKFLOW_ARN']\n    arn = execution_arn(workflow, slot['execution_name'])\n    if (slot.get('pk') != SLOT or slot.get('execution_arn') != arn\n            or slot.get('workflow_arn') != workflow or env['RAW_BUCKET'] != 'ws-retail-raw-'+env['ACCOUNT']):\n        raise ValueError('Unexpected execution binding')\n    found = sf.describe_execution(executionArn=arn)\n    if found['status'] == 'RUNNING':\n        return dict(state='IN_PROGRESS', execution=arn)\n    if found['status'] != 'SUCCEEDED':\n        return dict(state='REVIEW', execution=arn, status=found['status'])\n    row = ledger(table)\n    after = outcome(row, slot, found, APPROVED, workflow, env['ACCOUNT'])\n    batch = json.loads(slot['payload_json'])['batch_id']\n    tx = finish_request(env['TABLE'], row, slot, after, encode_field)\n    # An ambiguous response is resolved on the next tick from the durable state.\n    db.transact_write_items(**tx)\n    return dict(state='FINALIZED', batch_id=batch, result=after['batches'][batch]['state'],\n                committed=int(after['committed']), revision=int(after['rev']))\n\n\ndef recover(table, sf, env, now, db=None):\n    slot = read_state(table, SLOT)\n    if slot and slot['phase']=='STARTED':\n        return complete_started(table,sf,env,slot,db)\n    if not slot or slot['phase']!='STARTING':\n        return {'state':'BUSY'}\n    workflow = env['WORKFLOW_ARN']\n    if slot.get('workflow_arn') != workflow:\n        raise ValueError('Unexpected workflow')\n    payload = slot['payload_json']\n    event = json.loads(payload)\n    batch = event['batch_id']\n    row = ledger(table)\n    entry = row['batches'][batch]\n    name = 'ws-'+batch+'-'+APPROVED[batch]\n    expected = dict(batch_id=batch, sequence_no=int(batch[1:]), bucket=env['RAW_BUCKET'],\n                    key=batch+'/manifest.json', version_id=entry['manifest_version'],\n                    expected_sha256=APPROVED[batch], owner=slot['owner'], execution_name=name)\n    if (slot['execution_name']!=name or entry['owner']!=slot['owner']\n            or entry['state']!='IN_PROGRESS' or entry['sha256']!=APPROVED[batch]\n            or row['committed']+1!=expected['sequence_no']\n            or payload!=json.dumps(expected,sort_keys=True,separators=(',',':'))):\n        raise ValueError('Inconsistent claim')\n    arn = execution_arn(workflow,name)\n    try:\n        found = sf.describe_execution(executionArn=arn)\n    except Exception as exc:\n        if getattr(exc,'response',{}).get('Error',{}).get('Code')!='ExecutionDoesNotExist':\n            raise\n        age = now-slot['since']\n        if age < 60:\n            return {'state':'CHECK_PENDING'}\n        if age > 900:\n            return {'state':'REVIEW'}\n        if read_state(table,SLOT)!=slot or ledger(table)!=row:\n            return {'state':'CHECK_PENDING'}\n        return start(table,sf,workflow,slot)\n    if (found['executionArn']!=arn or found['stateMachineArn']!=workflow or found['input']!=payload):\n        raise ValueError('Execution mismatch')\n    confirm(table,slot,arn)\n    return {'state':'RECOVERED','execution':arn,'status':found['status']}\n\n\ndef dispatch(table, sqs, sf, env, owner, now, s3, db=None):\n    if not reserve(table, SLOT, owner, now):\n        return recover(table, sf, env, now, db)\n    queue = env['QUEUE_URL']\n    held = True\n    try:\n        messages = sqs.receive_message(QueueUrl=queue, MaxNumberOfMessages=1,\n                                       WaitTimeSeconds=2).get('Messages', [])\n        if not messages:\n            return {'state': 'EMPTY'}\n        msg = messages[0]\n        data = parse(msg['Body'], env['ACCOUNT'], env['RAW_BUCKET'])\n        row = ledger(table)\n        version, blob = manifest(s3,data['bucket'],data['batch_id'],data['version_id'])\n        route, plan = prepare(row,SLOT,APPROVED,data['batch_id'],version,blob,data['bucket'],owner)\n        if route in ('REPLAY','QUARANTINED') and msg.get('ReceiptHandle'):\n            # Never persist receipt handles. Only acknowledge a freshly received duplicate.\n            current = ledger(table)\n            lock = read_state(table,SLOT)\n            if not lock or lock.get('owner')!=owner or lock.get('phase')!='RESERVED':\n                held = False\n                return {'state':'CHECK_PENDING'}\n            if current!=row:\n                return {'state':'CHECK_PENDING'}\n            entry = current['batches'][data['batch_id']]\n            if not entry.get('manifest_version'):\n                return dict(state='REVIEW',reason='MISSING_MANIFEST_VERSION',batch_id=data['batch_id'])\n            if acknowledge_terminal(sqs,queue,msg['ReceiptHandle'],current,APPROVED,\n                                    data['batch_id'],version,blob):\n                return dict(state='ACKED',batch_id=data['batch_id'],decision=route)\n            return dict(state='REVIEW',batch_id=data['batch_id'])\n        if route != 'READY':\n            return {'state':route,'batch_id':data['batch_id']}\n        workflow = env['WORKFLOW_ARN']\n        execution_arn(workflow,plan['name'])\n        tx = request(env['TABLE'],plan,workflow)\n        # A transport error may hide a committed transaction. Never release STARTING.\n        held = False\n        db.transact_write_items(**tx)\n        return start(table,sf,workflow,dict(owner=owner,execution_name=plan['name'],payload_json=plan['payload']))\n    finally:\n        if held:\n            release(table, SLOT, owner)\n\n\ndef handler(event, context):\n    import boto3\n    env = os.environ\n    owner = context.aws_request_id\n    now = int(time.time())\n    table = boto3.resource('dynamodb').Table(env['TABLE'])\n    if event == {'action': 'audit'} and env.get('MODE') == 'PAUSED':\n        return audit(table, boto3.client('s3'), env['RAW_BUCKET'])\n    if event == {'action': 'probe'}:\n        return probe(table, owner, now)\n    if (event != {'action': 'tick'} or env.get('MODE') != 'LIVE'\n            or not env.get('WORKFLOW_ARN')):\n        return {'state': 'PAUSED'}\n    return dispatch(table, boto3.client('sqs'), boto3.client('stepfunctions'), env, owner, now,\n                    boto3.client('s3'), boto3.client('dynamodb'))\n"
+        },
+        "Environment": {
+          "Variables": {
+            "MODE": "LIVE",
+            "ACCOUNT": "472158500761",
+            "TABLE": {
+              "Ref": "Ledger"
+            },
+            "QUEUE_URL": {
+              "Ref": "Queue"
+            },
+            "RAW_BUCKET": "ws-retail-raw-472158500761",
+            "WORKFLOW_ARN": "disabled-for-terminal-replay"
+          }
+        }
+      }
+    }
+  }
+}
