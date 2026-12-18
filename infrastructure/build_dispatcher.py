@@ -45,10 +45,12 @@ def generate():
     state = (ROOT/'lambdas/batch_state.py').read_text(encoding='utf8')
     gate = (ROOT/'lambdas/dispatch_gate.py').read_text(encoding='utf8')
     claim = (ROOT/'lambdas/dispatch_claim.py').read_text(encoding='utf8')
+    finish = (ROOT/'lambdas/dispatch_finish.py').read_text(encoding='utf8')
     dispatcher = (ROOT/'lambdas/dispatcher.py').read_text(encoding='utf8')
     code = '\n'.join(['APPROVED = '+repr(approved), state.split('def conditional_failure(')[0],
                        gate.replace('from .batch_state import decide',''),
-                       claim.replace('from .dispatch_gate import classify',''), dispatcher])
+                       claim.replace('from .dispatch_gate import classify',''),
+                       finish.replace('from .dispatch_gate import classify',''), dispatcher])
     compile(code, 'index.py', 'exec')
     add('Dispatcher', 'Lambda::Function', FunctionName=name, Runtime='python3.13',
         Handler='index.handler', Timeout=30, MemorySize=256, Role=arn('DispatcherRole'),

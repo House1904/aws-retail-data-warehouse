@@ -1,4 +1,4 @@
-"""V3 dispatcher. The generated template supplies APPROVED and deploys paused."""
+"""V4 dispatcher. The generated template supplies APPROVED and deploys paused."""
 import json
 import os
 import time
@@ -6,6 +6,7 @@ import time
 if __package__:
     from .dispatch_gate import classify
     from .dispatch_claim import prepare, request
+    from .dispatch_finish import outcome, finish_request, acknowledge_terminal
 
 SLOT = 'LOCK#PIPELINE'
 LEDGER = 'STATE#PIPELINE'
@@ -132,8 +133,36 @@ def start(table, sf, workflow, slot):
     return {'state':'STARTED', 'execution':arn}
 
 
-def recover(table, sf, env, now):
+def encode_field(value):
+    from boto3.dynamodb.types import TypeSerializer
+    return TypeSerializer().serialize(value)
+
+
+def complete_started(table, sf, env, slot, db):
+    workflow = env['WORKFLOW_ARN']
+    arn = execution_arn(workflow, slot['execution_name'])
+    if (slot.get('pk') != SLOT or slot.get('execution_arn') != arn
+            or slot.get('workflow_arn') != workflow or env['RAW_BUCKET'] != 'ws-retail-raw-'+env['ACCOUNT']):
+        raise ValueError('Unexpected execution binding')
+    found = sf.describe_execution(executionArn=arn)
+    if found['status'] == 'RUNNING':
+        return dict(state='IN_PROGRESS', execution=arn)
+    if found['status'] != 'SUCCEEDED':
+        return dict(state='REVIEW', execution=arn, status=found['status'])
+    row = ledger(table)
+    after = outcome(row, slot, found, APPROVED, workflow, env['ACCOUNT'])
+    batch = json.loads(slot['payload_json'])['batch_id']
+    tx = finish_request(env['TABLE'], row, slot, after, encode_field)
+    # An ambiguous response is resolved on the next tick from the durable state.
+    db.transact_write_items(**tx)
+    return dict(state='FINALIZED', batch_id=batch, result=after['batches'][batch]['state'],
+                committed=int(after['committed']), revision=int(after['rev']))
+
+
+def recover(table, sf, env, now, db=None):
     slot = read_state(table, SLOT)
+    if slot and slot['phase']=='STARTED':
+        return complete_started(table,sf,env,slot,db)
     if not slot or slot['phase']!='STARTING':
         return {'state':'BUSY'}
     workflow = env['WORKFLOW_ARN']
@@ -175,7 +204,7 @@ def recover(table, sf, env, now):
 
 def dispatch(table, sqs, sf, env, owner, now, s3, db=None):
     if not reserve(table, SLOT, owner, now):
-        return recover(table, sf, env, now)
+        return recover(table, sf, env, now, db)
     queue = env['QUEUE_URL']
     held = True
     try:
@@ -188,6 +217,22 @@ def dispatch(table, sqs, sf, env, owner, now, s3, db=None):
         row = ledger(table)
         version, blob = manifest(s3,data['bucket'],data['batch_id'],data['version_id'])
         route, plan = prepare(row,SLOT,APPROVED,data['batch_id'],version,blob,data['bucket'],owner)
+        if route in ('REPLAY','QUARANTINED') and msg.get('ReceiptHandle'):
+            # Never persist receipt handles. Only acknowledge a freshly received duplicate.
+            current = ledger(table)
+            lock = read_state(table,SLOT)
+            if not lock or lock.get('owner')!=owner or lock.get('phase')!='RESERVED':
+                held = False
+                return {'state':'CHECK_PENDING'}
+            if current!=row:
+                return {'state':'CHECK_PENDING'}
+            entry = current['batches'][data['batch_id']]
+            if not entry.get('manifest_version'):
+                return dict(state='REVIEW',reason='MISSING_MANIFEST_VERSION',batch_id=data['batch_id'])
+            if acknowledge_terminal(sqs,queue,msg['ReceiptHandle'],current,APPROVED,
+                                    data['batch_id'],version,blob):
+                return dict(state='ACKED',batch_id=data['batch_id'],decision=route)
+            return dict(state='REVIEW',batch_id=data['batch_id'])
         if route != 'READY':
             return {'state':route,'batch_id':data['batch_id']}
         workflow = env['WORKFLOW_ARN']
