@@ -1,0 +1,31 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "EmailDrill": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmName": "ws-retail-test-email-11e",
+        "AlarmDescription": "TEST ONLY | FCAJ email drill | No pipeline incident",
+        "ActionsEnabled": true,
+        "AlarmActions": [
+          "arn:aws:sns:ap-southeast-1:472158500761:ws-retail-alerts"
+        ],
+        "Namespace": "AWS/Lambda",
+        "MetricName": "Errors",
+        "Statistic": "Sum",
+        "Dimensions": [
+          {
+            "Name": "FunctionName",
+            "Value": "ws-retail-dispatcher"
+          }
+        ],
+        "Period": 60,
+        "EvaluationPeriods": 1,
+        "DatapointsToAlarm": 1,
+        "ComparisonOperator": "LessThanThreshold",
+        "Threshold": 0,
+        "TreatMissingData": "notBreaching"
+      }
+    }
+  }
+}
