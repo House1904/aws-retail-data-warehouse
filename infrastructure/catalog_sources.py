@@ -83,6 +83,7 @@ def audit(session):
     pre.check(session)
     require(pre.controls(session) == row, 'Ledger changed')
     print('CATALOG_SOURCES_AUDIT_OK 24 files 260148 reported rows B005_EXCLUDED NO_SQL')
+    return runs
 
 
 if __name__ == '__main__':
