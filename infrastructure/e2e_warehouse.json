@@ -1,0 +1,60 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Parameters": {
+    "ScratchBucket": {
+      "Type": "String",
+      "AllowedPattern": "ws-retail-e2e-storage-scratch-[a-z0-9]+"
+    },
+    "CopyRoleName": {
+      "Type": "String",
+      "AllowedPattern": "ws-retail-redshift-CopyRole-[A-Za-z0-9]+"
+    },
+    "RunId": {
+      "Type": "String",
+      "AllowedPattern": "[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"
+    }
+  },
+  "Resources": {
+    "ScratchRead": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "PolicyName": "RetailE2EReadB004",
+        "Roles": [
+          {
+            "Ref": "CopyRoleName"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": [
+                "s3:GetBucketLocation",
+                "s3:ListBucket"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:aws:s3:::${ScratchBucket}"
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": "s3:GetObject",
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:aws:s3:::${ScratchBucket}/validated/tables/customer/batch_partition=B004/run=${RunId}/part-00000.parquet"
+                },
+                {
+                  "Fn::Sub": "arn:aws:s3:::${ScratchBucket}/validated/tables/employee/batch_partition=B004/run=${RunId}/part-00000.parquet"
+                },
+                {
+                  "Fn::Sub": "arn:aws:s3:::${ScratchBucket}/validated/tables/product/batch_partition=B004/run=${RunId}/part-00000.parquet"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}
