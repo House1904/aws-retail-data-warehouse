@@ -18,15 +18,28 @@ EXPECTED = (64741, 21646, 129270, 802870630, 0)
 NAMES = """SELECT
  (SELECT COUNT(*) FROM pg_namespace WHERE nspname='ws_bi'),
  (SELECT COUNT(*) FROM pg_user WHERE usename='ws_bi_reader')"""
+USAGE = 'GRANT USAGE ON SCHEMA dw TO ws_bi_reader'
 ACCESS = """SELECT NOT usesuper AND NOT usecreatedb,
  has_schema_privilege('ws_bi_reader','ws_bi','usage'),
  NOT has_schema_privilege('ws_bi_reader','ws_bi','create'),
  has_table_privilege('ws_bi_reader','ws_bi.sales_v1','select'),
- NOT has_schema_privilege('ws_bi_reader','dw','usage'),
+ has_schema_privilege('ws_bi_reader','dw','usage'),
  NOT has_schema_privilege('ws_bi_reader','stg','usage'),
  NOT has_schema_privilege('ws_bi_reader','audit','usage'),
- NOT has_table_privilege('ws_bi_reader','dw.fact_sales','select')
+ NOT has_schema_privilege('ws_bi_reader','dw','create'),
+ {checks}
  FROM pg_user WHERE usename='ws_bi_reader'"""
+
+
+def access_flags(api, conn):
+    _, tables = db.plan(db.DDL.read_text(encoding='utf8'))
+    checks = ["NOT has_table_privilege('ws_bi_reader','%s','select')" % name
+              for name in tables if name.startswith('dw.')]
+    flags = row(api, conn, ACCESS.format(checks=', '.join(checks)))
+    require(len(flags) == 8 + len(checks) and len(checks) == 14 and
+            all(x is True for x in flags[:4] + flags[5:]) and
+            type(flags[4]) is bool, 'Review BI privileges before proceeding')
+    return flags[4]
 
 
 def plan():
@@ -66,6 +79,7 @@ def statements(sql, encoded):
         'REVOKE ALL ON TABLE '+VIEW+' FROM PUBLIC',
         "CREATE USER "+READER+" PASSWORD '"+encoded+"' NOCREATEDB NOCREATEUSER",
         'GRANT USAGE ON SCHEMA ws_bi TO '+READER,
+        USAGE,
         'GRANT SELECT ON TABLE '+VIEW+' TO '+READER,
     ]
 
@@ -107,30 +121,40 @@ def metrics(api, conn, source):
 
 
 def run(session, action, sql):
-    require(action in ('preview', 'install', 'verify'), 'Unknown operation')
+    require(action in ('preview', 'install', 'verify', 'repair'), 'Unknown operation')
     bi_network.run(session, 'verify')
     server = session.client('redshift-serverless')
     conn = db.connection(server)
     api = session.client('redshift-data')
-    if action != 'verify':
+    if action in ('preview', 'install'):
         require(row(api, conn, NAMES) == (0, 0), 'Name in use. Verify existing setup first.')
         metrics(api, conn, '('+sql+') AS retail_sales')
         if action == 'install':
             paused(session)
             install(api, conn, sql)
     if action != 'preview':
-        flags = row(api, conn, ACCESS)
-        require(len(flags) == 8 and all(x is True for x in flags), 'Review BI privileges')
+        allowed = access_flags(api, conn)
+        changed = False
+        if action == 'repair' and not allowed:
+            paused(session)
+            db.wait(api, api.execute_statement(**conn, Sql=USAGE)['Id'])
+            changed = True
+            allowed = access_flags(api, conn)
+        require(allowed, 'Missing dw USAGE. Review and run repair.')
+        print('BI_ACCESS_SCOPE_OK dw USAGE, no SELECT on 14 warehouse tables')
         metrics(api, conn, VIEW)
         endpoint = server.get_workgroup(workgroupName=db.WG)['workgroup']['endpoint']
         print('BI_ENDPOINT', endpoint['address'], endpoint['port'], db.DB, READER, VIEW)
     paused(session)
-    print('BI_ACCESS_'+action.upper()+'_OK', 'SELECT_ONLY' if action != 'install' else 'CREATED')
+    status = 'CREATED' if action == 'install' else 'SELECT_ONLY'
+    if action == 'repair':
+        status = 'GRANTED_DW_USAGE' if changed else 'ALREADY_GRANTED'
+    print('BI_ACCESS_'+action.upper()+'_OK', status)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['plan', 'preview', 'install', 'verify'])
+    parser.add_argument('action', choices=['plan', 'preview', 'install', 'verify', 'repair'])
     mode = parser.parse_args().action
     query = plan()
     if mode != 'plan':
